@@ -38,6 +38,8 @@ jobs:
             CIA_VERSION="$MANUAL_VERSION" make cia
             test -s build/whats3ds.cia
           else
+            # A fork may not have the release tags that name the version.
+            git describe --tags --match 'v[0-9]*' >/dev/null 2>&1 || export CIA_VERSION=0.3.0
             make build
           fi
           test -s build/whats3ds.3dsx
