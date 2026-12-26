@@ -8,6 +8,7 @@
 #include "link/bridge.h"
 #include "link/view.h"
 #include "link/language.h"
+#include "link/lid.h"
 #include "link/texture.h"
 #include "link/emoji.h"
 #include "link/keyboard.h"
@@ -62,6 +63,7 @@ static bool live_post, search_editing, search_submit;
 static const char *settings_error;
 static bool system_keyboard;
 static bool settings_open, confirm_unlink, unlinking;
+enum { SETTING_COUNT = 4, SETTING_Y = 34, SETTING_STEP = 29, SETTING_HEIGHT = 26, UNLINK_Y = 169, UNLINK_HEIGHT = 27 };
 static char search_query[LIMIT+1], search_input[LIMIT+1];
 static char composed[LIMIT+1];
 static C3D_RenderTarget *live_top, *live_bottom;
@@ -442,7 +444,7 @@ static void top_screen(void) {
     if (light_theme) box(0, 34, 400, 188, wallpaper);
     box(0, 0, 400, 34, header);
     avatar(ACTIVE_CHAT, 19, 17);
-    char title[121]; snprintf(title,sizeof title,"%s",live.active_name);
+    char title[121]; snprintf(title,sizeof title,"%s",chat_name(live.active_name));
     ellipsize(title,sizeof title,345/1.3f);
     label(41, 4, title, header_ink, .65f);
     text_more = false;
@@ -995,37 +997,38 @@ static void lower_screen(void) {
         box(0, 0, 320, 30, header);
         bounded_label(12, 5, 66, tr("Back"), light_theme ? header_ink : muted, .53f);
         centered(78, 2, 164, tr("Settings"), header_ink, .64f);
-        const char *names[] = {tr("Language"), tr("Keyboard"), tr("Theme")};
+        const char *names[] = {tr("Language"), tr("Keyboard"), tr("Theme"), tr("Alerts")};
         const char *values[] = {language_name(), system_keyboard ? tr("3DS system") : "Whats3DS",
-                                light_theme ? tr("Light") : tr("Dark")};
-        for (int i=0; i<3; i++) {
-            int y = 34 + i*35;
-            rounded(10, y, 300, 31, 7, surface);
-            bounded_label(20, y+6, 83, names[i], ink, .52f);
-            label(109, y+6, "<", accent, .52f);
-            centered(122, y+6, 160, values[i], ink, .52f);
-            label(287, y+6, ">", accent, .52f);
+                                light_theme ? tr("Light") : tr("Dark"),
+                                lid_alerts() ? tr("With the lid closed") : tr("Off")};
+        for (int i=0; i<SETTING_COUNT; i++) {
+            int y = SETTING_Y + i*SETTING_STEP;
+            rounded(10, y, 300, SETTING_HEIGHT, 7, surface);
+            bounded_label(20, y+5, 83, names[i], ink, .52f);
+            label(109, y+5, "<", accent, .52f);
+            centered(122, y+5, 160, values[i], ink, .52f);
+            label(287, y+5, ">", accent, .52f);
         }
         const char *prompt = confirm_unlink ? tr("Remove this device from WhatsApp?") :
             settings_error ? settings_error : tr("Linked device");
-        bounded_label(16, 137, 288, prompt, ink, .49f);
+        bounded_label(16, 150, 288, prompt, ink, .49f);
         if (unlinking) {
-            bounded_label(16, 163, 288, tr("Unlinking device..."), muted, .50f);
+            bounded_label(16, 173, 288, tr("Unlinking device..."), muted, .50f);
         } else {
-            rounded(10, 157, 174, 33, 7, danger);
-            centered(10, 163, 174, confirm_unlink ? tr("Confirm unlink") : tr("Unlink device"), ink, .54f);
+            rounded(10, UNLINK_Y, 174, UNLINK_HEIGHT, 7, danger);
+            centered(10, UNLINK_Y+4, 174, confirm_unlink ? tr("Confirm unlink") : tr("Unlink device"), ink, .54f);
             if (confirm_unlink) {
-                rounded(190, 157, 120, 33, 7, surface);
-                centered(190, 163, 120, tr("Cancel"), ink, .54f);
+                rounded(190, UNLINK_Y, 120, UNLINK_HEIGHT, 7, surface);
+                centered(190, UNLINK_Y+4, 120, tr("Cancel"), ink, .54f);
             }
         }
         char version[290];
         snprintf(version, sizeof version, "%s %s  -  %s", tr("Version"), live.version, tr("Made By Kayk Caputo"));
-        bounded_label(12, 194, live.can_update ? 205 : 296, version, ink, .50f);
-        bounded_label(12, 215, live.can_update ? 205 : 296, tr(live.update_status), muted, .47f);
+        bounded_label(12, 200, live.can_update ? 205 : 296, version, ink, .50f);
+        bounded_label(12, 218, live.can_update ? 205 : 296, tr(live.update_status), muted, .47f);
         if (live.can_update) {
-            rounded(222, 195, 88, 40, 10, tint);
-            centered(222, 205, 88, tr("Update"), ink, .55f);
+            rounded(222, 201, 88, 35, 10, tint);
+            centered(222, 209, 88, tr("Update"), ink, .55f);
         }
         return;
     }
@@ -1080,7 +1083,7 @@ static void lower_screen(void) {
         }
         avatar(id, 23, y + 18);
         char name[121];
-        snprintf(name, sizeof name, "%s", c->name);
+        snprintf(name, sizeof name, "%s", chat_name(c->name));
         ellipsize(name, sizeof name, 212 / 1.16f);
         label(44, y + 1, name, ink, .58f);
         label(312 - (int)(width(c->stamp) * .88f), y + 3, c->stamp, c->unread ? accent : muted, .44f);
@@ -1415,31 +1418,36 @@ static uint32_t handle_input(uint32_t keys,int x,int y) {
             else settings_open=false;
             return 2048;
         }
-        bool language_tap = (keys & KEY_TOUCH) && x >= 10 && x < 310 && y >= 34 && y < 65;
+        int setting = -1;
+        if ((keys & KEY_TOUCH) && x >= 10 && x < 310 && y >= SETTING_Y && (y - SETTING_Y) % SETTING_STEP < SETTING_HEIGHT)
+            setting = (y - SETTING_Y) / SETTING_STEP;
+        bool language_tap = setting == 0;
         if (!unlinking && !confirm_unlink && (language_tap || (keys & (KEY_LEFT | KEY_RIGHT)))) {
             bool previous = language_tap ? x >= 100 && x < 140 : (keys & KEY_LEFT) != 0;
             settings_error = language_step(previous ? -1 : 1) ? NULL : tr("Could not save language");
             return 2048;
         }
-        if (!unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
-            x >= 10 && x < 310 && y >= 69 && y < 100) {
+        if (!unlinking && !confirm_unlink && setting == 1) {
             if (keyboard_save_system(!system_keyboard)) {
                 system_keyboard = !system_keyboard;
                 settings_error = NULL;
             } else settings_error = tr("Could not save keyboard");
             return 2048;
         }
-        if (!unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
-            x >= 10 && x < 310 && y >= 104 && y < 135) {
+        if (!unlinking && !confirm_unlink && setting == 2) {
             if (save_theme(!light_theme)) {
                 apply_theme(!light_theme);
                 settings_error = NULL;
             } else settings_error = tr("Could not save theme");
             return 2048;
         }
+        if (!unlinking && !confirm_unlink && setting == 3) {
+            settings_error = lid_save_alerts(!lid_alerts()) ? NULL : tr("Could not save alerts");
+            return 2048;
+        }
         if (live.can_update && !unlinking && !confirm_unlink && (keys & KEY_TOUCH) &&
-            x>=222 && y>=195 && y<235) return 0x200000;
-        if (!unlinking && (keys & KEY_TOUCH) && y>=157 && y<190) {
+            x>=222 && y>=201 && y<236) return 0x200000;
+        if (!unlinking && (keys & KEY_TOUCH) && y>=UNLINK_Y && y<UNLINK_Y+UNLINK_HEIGHT) {
             if (x>=10 && x<184) {
                 if (confirm_unlink) {
                     confirm_unlink=false;

@@ -189,8 +189,14 @@ func deleteConversation(ctx context.Context, s inbox.Store, jid types.JID, messa
 	})
 }
 
+// incoming reports whether a message is new text or media from somebody else.
+func incoming(e *events.Message) bool {
+	return !e.Info.IsFromMe && supported(e.Info.Chat) && revokedMessageID(e.Message) == "" && messageBody(e) != ""
+}
+
 // AttachInbox registers before connection so early history and messages are not lost.
-func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *OncePhotos, report func(error)) uint32 {
+// It calls arrived with the chat of each new message once it's saved.
+func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *OncePhotos, report func(error), arrived func(jid string)) uint32 {
 	var stickerHistoryMu sync.Mutex
 	var stickerNotification *waE2E.HistorySyncNotification
 	var stickerAccount string
@@ -208,6 +214,9 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 			}
 			once.Remember(e)
 			err = transaction(ctx, db, func(tx *sql.Tx) error { return save(ctx, s, tx, c.Store, e, true) })
+			if err == nil && arrived != nil && incoming(e) {
+				arrived(e.Info.Chat.ToNonAD().String())
+			}
 		case *events.AppState:
 			if len(e.Index) >= 2 && e.Index[0] == appstate.IndexFavoriteSticker {
 				err = applyStickerFavorite(ctx, s, e.Index[1], e.GetStickerAction(), e.GetTimestamp())
@@ -525,6 +534,14 @@ func AttachInbox(ctx context.Context, c *whatsmeow.Client, db *sql.DB, once *Onc
 			if supported(e.JID) {
 				err = s.Name(ctx, db, e.JID.ToNonAD().String(), e.NewBusinessName, 3)
 			}
+		case *events.GroupInfo:
+			if supported(e.JID) && e.Name != nil {
+				err = s.Name(ctx, db, e.JID.String(), e.Name.Name, 4)
+			}
+		case *events.JoinedGroup:
+			if supported(e.JID) {
+				err = s.Name(ctx, db, e.JID.String(), e.GroupName.Name, 4)
+			}
 		case *events.Picture:
 			if supported(e.JID) {
 				err = s.SetAvatar(ctx, e.JID.ToNonAD().String(), nil, 0)
@@ -617,20 +634,6 @@ func SyncContacts(ctx context.Context, _ *whatsmeow.Client, s inbox.Store) error
 		after = batch[len(batch)-1].jid
 		runtime.Gosched()
 	}
-}
-func SyncGroups(ctx context.Context, c *whatsmeow.Client, s inbox.Store) error {
-	groups, err := c.GetJoinedGroups(ctx)
-	if err != nil {
-		return err
-	}
-	return transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		for _, g := range groups {
-			if err := s.Name(ctx, tx, g.JID.String(), g.Name, 4); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
 }
 
 var ErrLocalAfterSend = errors.New("sent, but local storage failed")

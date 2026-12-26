@@ -311,12 +311,7 @@ func (s Store) chatRows(ctx context.Context, query string, args ...any) ([]Chat,
 			return nil, err
 		}
 		if c.Name == "" {
-			c.Name = c.JID
-			if strings.HasSuffix(c.JID, "@s.whatsapp.net") {
-				c.Name = "+" + strings.TrimSuffix(c.JID, "@s.whatsapp.net")
-			} else if strings.HasSuffix(c.JID, "@lid") {
-				c.Name = "Unknown contact"
-			}
+			c.Name = fallbackName(c.JID)
 		}
 		out = append(out, c)
 	}

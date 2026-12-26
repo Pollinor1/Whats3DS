@@ -110,7 +110,7 @@ func TestStressReconnectAndUpdateChecks(t *testing.T) {
 		case 2:
 			response = stressReleaseTransport{200, `{"tag_name":"v99.0.0","assets":[{"name":"whats3ds.cia","size":20,"browser_download_url":"https://invalid.example/whats3ds.cia","digest":"sha256:abcd"}]}`}
 		case 3:
-			response = stressReleaseTransport{200, `{"tag_name":"v99.0.0","assets":[{"name":"whats3ds.cia","size":20,"browser_download_url":"` + releaseRepo + `/releases/download/v99.0.0/whats3ds.cia","digest":"sha256:abcd"}]}`}
+			response = stressReleaseTransport{200, `{"tag_name":"v99.0.0","assets":[{"name":"whats3ds.cia","size":20,"browser_download_url":"https://github.com/` + releaseRepository + `/releases/download/v99.0.0/whats3ds.cia","digest":"sha256:abcd"}]}`}
 		}
 		asset, err := checkUpdate(t.Context(), &http.Client{Transport: response}, name)
 		wantErr := i%4 == 1 || i%4 == 2

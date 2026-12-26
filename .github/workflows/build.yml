@@ -9,7 +9,7 @@ on:
       version:
         description: Version to build and publish in this repository
         required: true
-        default: 0.3.0
+        default: 0.3.2
 permissions:
   contents: read
 jobs:
@@ -39,7 +39,7 @@ jobs:
             test -s build/whats3ds.cia
           else
             # A fork may not have the release tags that name the version.
-            git describe --tags --match 'v[0-9]*' >/dev/null 2>&1 || export CIA_VERSION=0.3.0
+            git describe --tags --match 'v[0-9]*' >/dev/null 2>&1 || export CIA_VERSION=0.3.2
             make build
           fi
           test -s build/whats3ds.3dsx
@@ -82,7 +82,13 @@ jobs:
               git log --reverse --format='- %s (%h)' HEAD
             fi
             printf '\n'
-            cat .github/release-install.md
+            # A fork links to its own package, never to the original one.
+            code=assets/whats3ds-fbi-qr.png
+            if [[ "$GITHUB_REPOSITORY" != KaykCaputo/Whats3DS && -s "assets/qr/$GITHUB_REPOSITORY_OWNER.png" ]]; then
+              code="assets/qr/$GITHUB_REPOSITORY_OWNER.png"
+            fi
+            sed -e "s#KaykCaputo/Whats3DS/master/assets/whats3ds-fbi-qr.png#$GITHUB_REPOSITORY/$GITHUB_SHA/$code#" \
+              -e "s#KaykCaputo/Whats3DS#$GITHUB_REPOSITORY#g" .github/release-install.md
             if [[ -n "$previous" ]]; then
               printf '\n[Full changelog](https://github.com/%s/compare/%s...%s)\n' "$GITHUB_REPOSITORY" "$previous" "$TAG"
             fi

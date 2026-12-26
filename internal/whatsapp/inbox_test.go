@@ -44,7 +44,7 @@ func TestDeletedChatDoesNotReturnWithHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	dispatch := client.DangerousInternals().DispatchEvent
 	base := time.Now().Add(-time.Hour).Unix()
 	deliver := func(id string, stamp int64) {
@@ -207,7 +207,7 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	dispatch := client.DangerousInternals().DispatchEvent
 	base := time.Now().Add(-time.Hour).Unix()
 	assertUnread := func(want int) {
@@ -313,7 +313,7 @@ func TestInboxCommitsBeforeAcknowledgingAndRetainsStickerDescriptor(t *testing.T
 	chat := types.NewJID("456", types.DefaultUserServer)
 	client := NewClient(&store.Device{ID: &account}, nil)
 	var storageErr error
-	handler := AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { storageErr = err })
+	handler := AttachInbox(t.Context(), client, db, &OncePhotos{}, func(err error) { storageErr = err }, nil)
 	defer client.RemoveEventHandler(handler)
 	event := &events.Message{
 		Info: types.MessageInfo{ID: "sticker", MessageSource: types.MessageSource{Chat: chat}},
@@ -392,7 +392,7 @@ CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	historyMessage := func(id string, stamp int64) *waHistorySync.HistorySyncMsg {
 		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
 			Key:     &waCommon.MessageKey{RemoteJID: new(pinned), ID: new(id), FromMe: new(false)},
@@ -574,7 +574,7 @@ CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	dispatch := client.DangerousInternals().DispatchEvent
 	meta := func(id byte, stamp int64) *waHistorySync.StickerMetadata {
 		return &waHistorySync.StickerMetadata{FileSHA256: bytes.Repeat([]byte{id}, 32),
@@ -685,7 +685,7 @@ CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &account}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	emit := func(event any) {
 		t.Helper()
 		if client.DangerousInternals().DispatchEvent(event) {
@@ -761,7 +761,7 @@ INSERT INTO whatsmeow_contacts VALUES('123:4@s.whatsapp.net','222@s.whatsapp.net
 		t.Fatal(err)
 	}
 	client := NewClient(&store.Device{ID: &me, LID: lid}, nil)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	deliver := func(chat types.JID, id string, info *waE2E.ContextInfo) {
 		t.Helper()
 		e := &events.Message{

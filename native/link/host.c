@@ -2,6 +2,7 @@
 #include "bridge.h"
 #include "view.h"
 #include "language.h"
+#include "lid.h"
 #include <3ds.h>
 #include <curl/curl.h>
 #include <errno.h>
@@ -222,6 +223,7 @@ static void scan_input(void) {
 static void ui_suspend(APT_HookType event, void *user) {
     (void)user;
     if (event != APTHOOK_ONSUSPEND && event != APTHOOK_ONSLEEP) return;
+    lid_suspend();
     LightLock_Lock(&ui_lock);
     ui_paused = true;
     LightLock_Unlock(&ui_lock);
@@ -248,9 +250,12 @@ static void ui_worker(void *unused) {
         ++ui_loops;
         if (gap>ui_max_gap) ui_max_gap=gap;
         stop=ui_stop; available=ui_action==0;
-        if (!stop && (ui_paused || ui_keyboard_pending)) {
+        const bool dark = lid_is_closed();
+        if (!stop && (ui_paused || ui_keyboard_pending || dark)) {
+            // Draw both screens again after opening the console.
+            if (dark) ui_resumed = true;
             LightLock_Unlock(&ui_lock);
-            svcSleepThread(8000000ULL);
+            svcSleepThread(dark ? 50000000ULL : 8000000ULL);
             continue;
         }
         bool keyboard_closed = ui_keyboard_result != 0;
@@ -463,6 +468,7 @@ static void check_application_lifecycle(void) {
         // Native cleanup finalizes SQLite and stops graphics and transport.
         wasi_exit(0);
     }
+    if (graphics_active) lid_poll();
     if (graphics_active && ui_paused) {
         LightLock_Lock(&ui_lock);
         ui_paused = false;
@@ -714,6 +720,7 @@ void i3_ctr6_render(wasmModuleInstance *i,U32 top,U32 tn,U32 bottom,U32 bn,U32 a
         ui_report_at=osGetTime()+5000;
         aptHook(&ui_apt_hook, ui_suspend, NULL);
         graphics_active=true;
+        lid_start();
         LightEvent_Signal(&ui_start_event);
     }
     const LinkView *view=(const LinkView *)link_buffer(i,top,tn);
@@ -777,6 +784,13 @@ U32 i3_ctr7_compose(wasmModuleInstance *i,U32 ptr,U32 len) {
     LightLock_Unlock(&ui_lock);
     return (U32)n;
 }
+U32 i3_ctr9_lidclosed(wasmModuleInstance *i) {
+    (void)i;
+    return lid_is_closed();
+}
+void i3_ctr6_notify(wasmModuleInstance *i, U32 ptr, U32 len) {
+    lid_notify((const char *)link_buffer(i, ptr, len), len);
+}
 static bool should_relink;
 void i3_ctr6_relink(wasmModuleInstance *i) { should_relink = true; }
 
@@ -794,6 +808,7 @@ static int link_session(void) {
     mkdir("sdmc:/3ds", 0777);
     mkdir("sdmc:/3ds/whats3ds", 0777);
     language_load();
+    lid_load();
     // Use the full clock and cache on New 3DS models. Ignored on the original.
     osSetSpeedupEnable(true);
     unlink("sdmc:/3ds/whats3ds/video.tmp");
@@ -841,6 +856,7 @@ static int link_session(void) {
         link_record_stderr(message, strlen(message));
     }
     system_closing = aptShouldClose();
+    lid_stop();
     if (ui_thread) {
         if (graphics_active) aptUnhook(&ui_apt_hook);
         LightLock_Lock(&ui_lock);

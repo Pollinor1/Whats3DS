@@ -437,6 +437,10 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 		}
 	}()
 
+	namesNow := make(chan struct{}, 1)
+	namesStopped := make(chan struct{})
+	go func() { defer close(namesStopped); new(groupNames).run(ctx, c, s, feed, namesNow) }()
+
 	recovery := make(chan error, 1)
 	go func() { recovery <- whatsapp.RecoverLocalHistory(ctx, s, c.Store.ID.ToNonAD()) }()
 	recovering := true
@@ -446,6 +450,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 		<-mediaStopped
 		<-viewerStopped
 		<-historyStopped
+		<-namesStopped
 		viewer.close()
 		select {
 		case result := <-viewerDone:
@@ -589,8 +594,15 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 	var oncePending bool
 	composing := false
 	wasOnline, wasImporting, wasStale := false, false, false
+	var namesAt time.Time
+	namedSoon := make(map[string]bool)
 	for ctx.Err() == nil {
 		key := input()
+		closed := lidClosed() != 0
+		if consoleClosed.Swap(closed) && !closed {
+			// Somebody opened the console: show what arrived.
+			lastInput, viewDirty = time.Now(), true
+		}
 		online := c.IsConnected() && c.IsLoggedIn()
 		ack := key != 0 && key != 512
 		forceDraw = forceDraw || ack
@@ -786,6 +798,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 				feed.exhausted, feed.retryDelay = false, 0
 				backgroundAt = now.Add(10 * time.Second)
 				avatarsAt = now.Add(2 * time.Second)
+				namesAt = now.Add(3 * time.Second)
 				if zone, ok := clockZone(c.ConsoleServerTimeOffset()); ok && setLocalZone(zone) {
 					if err := s.SaveClockZone(ctx, zone); err != nil {
 						fmt.Printf("Save clock zone: %v\n", err)
@@ -1186,6 +1199,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			default:
 			}
 		}
+		if online && haveView && !recovering && !now.Before(namesAt) {
+			namesAt = now.Add(groupNamesInterval)
+			select {
+			case namesNow <- struct{}{}:
+			default:
+			}
+		}
 		manualHistory := key&0x100000 != 0
 		allowedHistory := haveView && online && viewer.ctx == nil && attachments.mode == attachClosed && !recovering && !composing && !pending &&
 			!oncePending && (manualHistory || !importing && !pinSyncPending && !mediaPending && now.Sub(lastInput) >= time.Second)
@@ -1270,6 +1290,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			imageTarget, audioTarget = inbox.MediaKey{}, inbox.MediaKey{}
 			scopeChanged := layoutChat != selected
 			for row, ch := range chats {
+				if ch.Name == inbox.UnnamedGroup {
+					// A new group is on screen. Don't wait for the next round.
+					if soon := now.Add(3 * time.Second); namesAt.After(soon) && !namedSoon[ch.JID] {
+						namedSoon[ch.JID] = true
+						namesAt = soon
+					}
+				}
 				stamp := ""
 				if ch.Stamp > 0 {
 					stamp = listTime(ch.Stamp, now)
@@ -1294,7 +1321,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 					inbox.PutViewAvatar(photos, inbox.ViewRows+inbox.ViewMessages, photo)
 				}
 				// Keep the unread-filtered row visible while browsing it.
-				if visible >= 0 && ch.Unread > 0 && filter != 1 {
+				// Nobody has read a message that arrived with the console closed.
+				if visible >= 0 && ch.Unread > 0 && filter != 1 && !closed {
 					if err := s.Read(ctx, selected); errors.Is(err, inbox.ErrStorageMemory) {
 						retryReading()
 						continue
@@ -1656,7 +1684,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http
 			}
 		}
 		// Give the CPU back while nobody is using the console.
-		if now.Sub(lastInput) < 3*time.Second || attachments.mode != attachClosed || len(animations) > 0 {
+		if closed && attachments.mode == attachClosed && !attachments.playing {
+			time.Sleep(150 * time.Millisecond)
+		} else if now.Sub(lastInput) < 3*time.Second || attachments.mode != attachClosed || len(animations) > 0 {
 			time.Sleep(12 * time.Millisecond)
 		} else {
 			time.Sleep(30 * time.Millisecond)

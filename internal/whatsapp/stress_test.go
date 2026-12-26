@@ -91,7 +91,7 @@ CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first
 			Body: &stalledMedia{ctx: req.Context(), opened: opened, resume: resume, reader: bytes.NewReader(encrypted)}}, nil
 	})}}
 	client := NewClient(&store.Device{ID: &account}, httpClient)
-	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) })
+	AttachInbox(ctx, client, db, &OncePhotos{}, func(err error) { t.Error(err) }, nil)
 	dispatch := client.DangerousInternals().DispatchEvent
 	base := time.Now().Add(-time.Hour).Truncate(time.Second)
 	source := types.MessageSource{Chat: chat, Sender: chat}

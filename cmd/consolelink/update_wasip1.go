@@ -21,7 +21,10 @@ import (
 // Build scripts set the version for both release formats.
 var appVersion = "dev"
 
-const releaseRepo = "https://github.com/KaykCaputo/Whats3DS"
+// A fork looks for updates in its own releases, so a package is never replaced
+// by one from another repository. The release workflow sets it.
+var releaseRepository = "KaykCaputo/Whats3DS"
+
 const maxUpdateSize = 96 << 20
 
 //go:wasmimport ctr updatemode
@@ -193,7 +196,7 @@ func versionParts(tag string) []int {
 }
 
 func checkUpdate(ctx context.Context, client *http.Client, name string) (updateAsset, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/KaykCaputo/Whats3DS/releases/latest", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+releaseRepository+"/releases/latest", nil)
 	if err != nil {
 		return updateAsset{}, err
 	}
@@ -215,7 +218,7 @@ func checkUpdate(ctx context.Context, client *http.Client, name string) (updateA
 		return updateAsset{}, nil
 	}
 	for _, asset := range release.Assets {
-		if asset.Name == name && asset.URL == releaseRepo+"/releases/download/"+release.Tag+"/"+name &&
+		if asset.Name == name && asset.URL == "https://github.com/"+releaseRepository+"/releases/download/"+release.Tag+"/"+name &&
 			asset.Size > 0 && asset.Size <= maxUpdateSize && strings.HasPrefix(asset.Digest, "sha256:") {
 			asset.Tag = release.Tag
 			return asset, nil

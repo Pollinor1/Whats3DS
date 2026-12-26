@@ -53,6 +53,12 @@ To add a language, [edit the translation CSV and rebuild](CONTRIBUTING.md#add-a-
 
 Tap **⋮ → Settings → Theme** to switch between **Dark** and **Light**. Whats3DS starts in dark mode and saves your choice on the SD card.
 
+### Message alerts
+
+Leave Whats3DS open and close the console. The screens turn off, but the app stays connected. When a message arrives, the notification light blinks green and **Notifications** in the HOME Menu gets an entry with the name of the chat. Chats that are muted or archived on your phone stay quiet.
+
+An application can't run while the console sleeps, after you close it, or while another game is open, so there are no alerts then. Staying awake uses more battery than sleep mode. With 10% or less left, and no charger, the console sleeps as usual. To always let it sleep, set **⋮ → Settings → Alerts** to **Off**.
+
 ### Keyboard
 
 The Whats3DS keyboard has **ñ**, comma, period and question mark next to the letters. Tap **áé** to type an accented letter. Tap the arrow for uppercase, **¿** and **¡**. After you pick a letter, the regular keys return. Hold the delete key to clear text quickly.

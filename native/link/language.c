@@ -103,6 +103,11 @@ void translate_status(char *out, size_t size, const char *source) {
     snprintf(out, size, "%s", tr(source));
 }
 
+// A real name is never translated, only the text shown when there is none.
+const char *chat_name(const char *name) {
+    return !strcmp(name, "Unnamed group") || !strcmp(name, "Unknown contact") ? tr(name) : name;
+}
+
 // The inbox stores media labels in brackets, followed by the original
 // caption or duration. Only translate the label, never the caption.
 const char *media_text(const char *body, char *out, size_t size) {
