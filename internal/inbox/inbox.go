@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS ui_deletion_sync (account TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS ui_positive_history_pins ON ui_history_pins(account,jid) WHERE pin>0;
 CREATE INDEX IF NOT EXISTS ui_positive_pin_overrides ON ui_pin_overrides(account,jid) WHERE pinned;
 CREATE INDEX IF NOT EXISTS ui_positive_chat_settings ON whatsmeow_chat_settings(our_jid,chat_jid) WHERE pinned;
+CREATE INDEX IF NOT EXISTS ui_archived_chat_settings ON whatsmeow_chat_settings(our_jid,chat_jid) WHERE archived;
+CREATE TABLE IF NOT EXISTS ui_clock (id INTEGER PRIMARY KEY CHECK(id=1),zone INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS ui_chats_order ON ui_chats(account,updated DESC,jid);`
 
 type Store struct {
@@ -216,13 +218,31 @@ WHERE account=?3 AND jid=?4 AND (updated<?1 OR ?2>0)`, stamp, unread, s.Account,
 	return err
 }
 
-// A page can only contain a pinned chat or one of the first offset+3 recent
+// Chat list filters. Keep them in sync with the tabs in native/main.c.
+const (
+	FilterAll = iota
+	FilterUnread
+	FilterGroups
+	FilterArchived
+)
+
+// The phone can archive a chat under its number or its LID. Resolve both so
+// the conversation leaves the regular lists either way.
+const archivedChats = `archived(jid) AS (
+ SELECT chat_jid FROM whatsmeow_chat_settings WHERE our_jid=?1 AND archived
+ UNION SELECT l.pn||'@s.whatsapp.net' FROM whatsmeow_chat_settings s
+ JOIN whatsmeow_lid_map l ON s.chat_jid LIKE '%@lid' AND l.lid=substr(s.chat_jid,1,instr(s.chat_jid,'@')-1)
+ WHERE s.our_jid=?1 AND s.archived
+)`
+
+// A page can only contain a pinned chat or one of the first offset+limit recent
 // matches. Resolve contact names, overrides and message previews for those
 // candidates, including phone-number aliases of pinned LIDs.
-const chatCandidates = `WITH recent AS (
+const chatCandidates = `WITH ` + archivedChats + `, recent AS (
  SELECT jid FROM ui_chats WHERE account=?1 AND updated>0
- AND (?2=0 OR (?3=1 AND unread>0) OR (?4=2 AND jid LIKE '%@g.us'))
- ORDER BY updated DESC,jid LIMIT (3+?5)
+ AND (?2=0 OR (?3=1 AND unread>0) OR (?4=2 AND jid LIKE '%@g.us') OR ?2=3)
+ AND (jid IN (SELECT jid FROM archived))=(?2=3)
+ ORDER BY updated DESC,jid LIMIT (?7+?5)
 ), pin_sources(jid) AS (
  SELECT jid FROM ui_history_pins WHERE account=?1 AND pin>0
  UNION ALL SELECT jid FROM ui_pin_overrides WHERE account=?1 AND pinned
@@ -233,7 +253,14 @@ const chatCandidates = `WITH recent AS (
  JOIN whatsmeow_lid_map l ON p.jid LIKE '%@lid' AND l.lid=substr(p.jid,1,instr(p.jid,'@')-1)
 ) `
 
+// Chats loads the rows that fit on the touch screen.
 func (s Store) Chats(ctx context.Context, offset, filter int, search string) ([]Chat, error) {
+	return s.ChatPage(ctx, offset, ViewRows, filter, search)
+}
+
+// ChatPage loads a longer run of the list, so scrolling through it doesn't
+// have to go back to the SD card for every row.
+func (s Store) ChatPage(ctx context.Context, offset, limit, filter int, search string) ([]Chat, error) {
 	query := `SELECT c.jid,COALESCE(NULLIF(p.full_name,''),NULLIF(a.full_name,''),NULLIF(p.first_name,''),NULLIF(a.first_name,''),CASE WHEN c.rank>=4 THEN NULLIF(c.name,'') END,NULLIF(p.push_name,''),NULLIF(a.push_name,''),NULLIF(p.business_name,''),NULLIF(a.business_name,''),NULLIF(c.name,''),'') AS display_name,c.unread,COALESCE((SELECT substr(m.body,1,120) FROM ui_messages m WHERE m.account=c.account AND m.jid=c.jid ORDER BY m.stamp DESC,m.id DESC LIMIT 1),''),c.updated,COALESCE(o.pinned, COALESCE(pa.pinned,0) OR COALESCE(pp.pinned,0) OR max(COALESCE(h.pin,0),COALESCE(ha.pin,0))>0) AS is_pinned FROM ui_chats c
 LEFT JOIN whatsmeow_lid_map l ON l.pn=substr(c.jid,1,instr(c.jid,'@')-1) AND c.jid LIKE '%@s.whatsapp.net'
 LEFT JOIN whatsmeow_contacts p ON p.our_jid=c.account AND p.their_jid=c.jid
@@ -246,12 +273,14 @@ LEFT JOIN ui_pin_overrides o ON o.account=c.account AND o.jid=(
  SELECT pin.jid FROM ui_pin_overrides pin WHERE pin.account=c.account
  AND pin.jid IN (c.jid,l.lid||'@lid') ORDER BY pin.stamp DESC, pin.jid DESC LIMIT 1
 )
-WHERE c.account=?1 AND (c.updated>0 OR is_pinned) AND (?2=0 OR (?3=1 AND c.unread>0) OR (?4=2 AND c.jid LIKE '%@g.us')) ORDER BY is_pinned DESC,CASE WHEN is_pinned THEN max(COALESCE(o.stamp,0),COALESCE(h.pin,0),COALESCE(ha.pin,0)) ELSE 0 END DESC,c.updated DESC,c.jid LIMIT 3 OFFSET ?5`
-	args := []any{s.Account, filter, filter, filter, offset}
+WHERE c.account=?1 AND (c.updated>0 OR is_pinned) AND (?2=0 OR (?3=1 AND c.unread>0) OR (?4=2 AND c.jid LIKE '%@g.us') OR ?2=3) AND (c.jid IN (SELECT jid FROM archived))=(?2=3) ORDER BY is_pinned DESC,CASE WHEN is_pinned THEN max(COALESCE(o.stamp,0),COALESCE(h.pin,0),COALESCE(ha.pin,0)) ELSE 0 END DESC,c.updated DESC,c.jid LIMIT ?7 OFFSET ?5`
+	args := []any{s.Account, filter, filter, filter, offset, search, limit}
 	if search == "" {
 		query = chatCandidates + strings.Replace(query, "FROM ui_chats c",
 			"FROM candidates k CROSS JOIN ui_chats c ON c.account=?1 AND c.jid=k.jid", 1)
 	} else {
+		// A search covers every conversation, archived ones included.
+		query = strings.Replace(query, " AND (c.jid IN (SELECT jid FROM archived))=(?2=3)", "", 1)
 		query = strings.Replace(query, " AND (c.updated>0 OR is_pinned)", "", 1)
 		// Include synced address-book entries even when they have no message history.
 		query = strings.Replace(query, "FROM ui_chats c", `FROM (
@@ -265,7 +294,6 @@ AND NOT EXISTS (SELECT 1 FROM ui_chats existing WHERE existing.account=cp.our_ji
 AND existing.jid=COALESCE(lm.pn||'@s.whatsapp.net',cp.their_jid))
 ) c`, 1)
 		query = strings.Replace(query, " ORDER BY is_pinned", ` AND (instr(lower(display_name),lower(?6))>0 OR (c.jid LIKE '%@s.whatsapp.net' AND instr(substr(c.jid,1,instr(c.jid,'@')-1),ltrim(?6,'+'))>0 AND ltrim(?6,'+')<>'')) ORDER BY is_pinned`, 1)
-		args = append(args, search)
 	}
 	return s.chatRows(ctx, query, args...)
 }
@@ -422,6 +450,19 @@ func ConsoleText(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// ClockZone returns the last known difference, in seconds, between the
+// console clock and UTC. The 3DS only stores local time.
+func (s Store) ClockZone(ctx context.Context) (int, error) {
+	var zone int
+	err := s.DB.QueryRowContext(ctx, `SELECT COALESCE((SELECT zone FROM ui_clock WHERE id=1),0)`).Scan(&zone)
+	return zone, err
+}
+
+func (s Store) SaveClockZone(ctx context.Context, zone int) error {
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO ui_clock(id,zone) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET zone=excluded.zone`, zone)
+	return err
 }
 
 // OldestMessage anchors the next page requested from the primary phone.

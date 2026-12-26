@@ -31,7 +31,7 @@ Check short buttons and status messages on the console. The graphical UI uses th
 - `native/main.c` draws both screens and handles touch and button input.
 - `cmd/consolelink/` connects the UI to the session and schedules history and media work.
 - `internal/whatsapp/` handles Whatsmeow events and downloads. `internal/inbox/` stores the conversations and prepares the data shown on screen.
-- `native/link/` handles the console side of SQLite, TLS, and photo decoding. Changes to Whatsmeow itself go in `scripts/whatsmeow-console.patch`. The build applies it to a fresh dependency copy.
+- `native/link/` handles the console side of SQLite, TLS, photo decoding and voice playback. Changes to Whatsmeow itself go in `scripts/whatsmeow-console.patch`. The build applies it to a fresh dependency copy.
 
 ## Check your change
 

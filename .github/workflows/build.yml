@@ -5,6 +5,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build and publish in this repository
+        required: true
+        default: 0.3.0
 permissions:
   contents: read
 jobs:
@@ -20,11 +25,17 @@ jobs:
           go-version-file: go.mod
       - name: Build packages
         shell: bash
+        env:
+          MANUAL_VERSION: ${{ inputs.version }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_EVENT_NAME" == push ]]; then
             version=${GITHUB_REF_NAME#v}
             [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
             CIA_VERSION="$version" make cia
+            test -s build/whats3ds.cia
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$MANUAL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            CIA_VERSION="$MANUAL_VERSION" make cia
             test -s build/whats3ds.cia
           else
             make build
@@ -41,7 +52,9 @@ jobs:
             build/whats3ds.cia
           if-no-files-found: error
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch'
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -58,7 +71,7 @@ jobs:
       - name: Generate release notes
         shell: bash
         run: |
-          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude "$GITHUB_REF_NAME" --exclude '*-*' HEAD 2>/dev/null || true)
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude "$TAG" --exclude '*-*' HEAD 2>/dev/null || true)
           {
             printf '## Changes\n\n'
             if [[ -n "$previous" ]]; then
@@ -69,10 +82,13 @@ jobs:
             printf '\n'
             cat .github/release-install.md
             if [[ -n "$previous" ]]; then
-              printf '\n[Full changelog](https://github.com/%s/compare/%s...%s)\n' "$GITHUB_REPOSITORY" "$previous" "$GITHUB_REF_NAME"
+              printf '\n[Full changelog](https://github.com/%s/compare/%s...%s)\n' "$GITHUB_REPOSITORY" "$previous" "$TAG"
             fi
           } > dist/release-notes.md
-          cp assets/whats3ds-fbi-qr.png dist/whats3ds-fbi-qr.png
+          # Point the FBI code at the repository that built this package.
+          sudo apt-get update -qq && sudo apt-get install -y -qq qrencode
+          qrencode -s 10 -m 4 -o dist/whats3ds-fbi-qr.png \
+            "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/whats3ds.cia"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,11 +98,11 @@ jobs:
           test -s dist/whats3ds.cia
           test -s dist/whats3ds.3dsx
           test -s dist/whats3ds-fbi-qr.png
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          if gh release view "$TAG" >/dev/null 2>&1; then
             echo 'Release already exists; refusing to overwrite.' >&2
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "$TAG" --target "$GITHUB_SHA" \
             dist/whats3ds.cia dist/whats3ds.3dsx dist/whats3ds-fbi-qr.png \
-            --verify-tag --latest --title "$GITHUB_REF_NAME" \
+            --latest --title "$TAG" \
             --notes-file dist/release-notes.md

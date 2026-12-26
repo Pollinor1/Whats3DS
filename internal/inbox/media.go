@@ -7,8 +7,28 @@ import (
 )
 
 const MediaSchema = `CREATE TABLE IF NOT EXISTS ui_media (account TEXT NOT NULL,jid TEXT NOT NULL,id TEXT NOT NULL,kind INTEGER NOT NULL,descriptor BLOB,embedded BLOB,preview BLOB,checked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,jid,id));
+CREATE INDEX IF NOT EXISTS ui_media_with_preview ON ui_media(account) WHERE preview IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ui_media_kind_by_chat ON ui_media(account,jid,kind);
 CREATE TABLE IF NOT EXISTS ui_sticker_previews (account TEXT NOT NULL,hash BLOB NOT NULL,pixels BLOB NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(account,hash));` + stickerCacheSchema
+
+const (
+	keptPreviews = 300
+	trimBatch    = 32
+)
+
+// TrimPreviews drops the pixels of older thumbnails so the database doesn't
+// grow with every photo. The message and its small embedded copy stay, and the
+// thumbnail is made again when somebody scrolls back to it.
+func (s Store) TrimPreviews(ctx context.Context) (more bool, err error) {
+	result, err := s.DB.ExecContext(ctx, `UPDATE ui_media SET preview=NULL,checked=0 WHERE rowid IN (
+SELECT rowid FROM ui_media WHERE account=?1 AND preview IS NOT NULL ORDER BY rowid DESC LIMIT ?2 OFFSET ?3)`,
+		s.Account, trimBatch, keptPreviews)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == trimBatch, err
+}
 
 type MediaKey struct{ JID, ID string }
 type Media struct {

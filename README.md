@@ -45,7 +45,7 @@ To disconnect, open **⋮ → Settings → Unlink device**.
 
 ### Language
 
-Open **⋮ → Settings → Language** and tap the language name or press left or right on the D-pad. Choose **Português (Brasil)** for Brazilian Portuguese. The change takes effect right away and stays on the SD card. To switch back, open **⋮ → Configurações → Idioma** and choose **English**.
+Whats3DS starts in the language of the HOME Menu when it can. To change it, open **⋮ → Settings → Language** and tap the language name or press left or right on the D-pad. Choose **Português (Brasil)** for Brazilian Portuguese. The change takes effect right away and stays on the SD card. To switch back, open **⋮ → Configurações → Idioma** and choose **English**.
 
 To add a language, [edit the translation CSV and rebuild](CONTRIBUTING.md#add-a-language).
 
@@ -55,7 +55,7 @@ Tap **⋮ → Settings → Theme** to switch between **Dark** and **Light**. Wha
 
 ### Keyboard
 
-Tap **Áé** on the Whats3DS keyboard to type an accented letter. Tap **Shift** for uppercase. After you pick a letter, the regular keys return.
+The Whats3DS keyboard has **ñ**, comma, period and question mark next to the letters. Tap **áé** to type an accented letter. Tap the arrow for uppercase, **¿** and **¡**. After you pick a letter, the regular keys return. Hold the delete key to clear text quickly.
 
 To use the console keyboard for messages and searches, tap **⋮ → Settings → Keyboard** and select **3DS system**. Your choice is saved on the SD card. **Done** returns to the chat with your draft ready to review. Tap the send arrow to send it.
 
@@ -65,7 +65,8 @@ Use the Touch Screen to pick a chat and the D-pad to read it on the top screen.
 
 | Where | Control | What it does |
 | --- | --- | --- |
-| Chat list | Drag up or down, then tap a chat | Scroll through your chats and open one. |
+| Chat list | Drag up or down or use the **Circle Pad**, then tap a chat | Scroll through your chats and open one. |
+| Chat list | **Archived** | See the chats you archived on your phone. They stay out of the other lists. |
 | Chat list | **Search** → **Name or phone number** | Find a chat by name or phone number. |
 | Open chat | **Search** → **Search this chat** | Search messages saved on the SD card. Tap a match to jump to it, use **L** / **R** to change pages or **B** to go back. |
 | Chat | **D-pad Up / Down** | Read older or newer messages, or scroll through a long message. |
@@ -97,15 +98,15 @@ Put WebP stickers in `/3ds/whats3ds/stickers` to browse them from SD. Animated s
 
 Tap the camera icon to open the viewfinder. Choose the front or rear camera, then tap **Take photo** or press **A**. You can take a picture and send it without leaving the app.
 
-Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. When the message field is empty, the send button becomes a microphone for recording a voice message.
+Tap **SD** to browse JPEGs in `DCIM` or `/3ds/whats3ds/photos`. Photos over 96 KB are sent as a smaller copy of up to 1024 pixels, without their location data. The file on the SD card stays as it is. Photos upload in the background, so you can keep reading and writing. When the message field is empty, the send button becomes a microphone for recording a voice message.
 
 Press **Y** to open a visible photo. In the photo viewer, **Save to SD** saves the original to `/3ds/whats3ds/photos`.
 
 ## Updates
 
-Whats3DS checks GitHub for updates before linking your phone or opening your chats.
+Whats3DS checks GitHub for updates before linking your phone. Once linked, it opens your chats first and checks a few minutes later.
 
-If a new release is available, choose **Update** to download and install it or **Skip** to keep going. You can also update later from Settings or through Universal-Updater.
+If a new release is available before linking, choose **Update** to download and install it or **Skip** to keep going. Later on, update from Settings or through Universal-Updater.
 
 Reopen Whats3DS after installing. If the console can't install the CIA from the app, use FBI to install `/3ds/whats3ds/update.cia`.
 
@@ -121,7 +122,7 @@ Run `make cia` to also build `build/whats3ds.cia`.
 
 Everything runs on the 3DS itself. Whats3DS uses Whatsmeow to connect directly to WhatsApp as a linked device, with end-to-end encryption for messages. There's no server of mine sitting between your console and WhatsApp.
 
-Chat history is stored unencrypted on your SD card so the app can read it locally. Anyone with access to the card may be able to read your stored messages.
+Older photo thumbnails are removed as new ones arrive and made again when you scroll back to them. Chat history is stored unencrypted on your SD card so the app can read it locally. Anyone with access to the card may be able to read your stored messages.
 
 ## Troubleshooting
 

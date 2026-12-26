@@ -17,7 +17,7 @@ func TestStickerCatalogUpgradeForcesDescriptorRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE ui_favorite_stickers(account TEXT NOT NULL,hash BLOB NOT NULL,descriptor BLOB,PRIMARY KEY(account,hash));
 CREATE TABLE ui_sticker_catalog_sync(account TEXT PRIMARY KEY,version INTEGER NOT NULL);
 INSERT INTO ui_sticker_catalog_sync VALUES('123@s.whatsapp.net',3);`); err != nil {
@@ -57,7 +57,7 @@ func TestStickerFilePersistsAndRejectsCorruptedChunks(t *testing.T) {
 	}
 	ctx := t.Context()
 	s := Store{DB: open(), Account: "123@s.whatsapp.net"}
-	if _, err := s.DB.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)`); err != nil {
+	if _, err := s.DB.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Init(ctx); err != nil {
@@ -91,5 +91,39 @@ INSERT INTO ui_sticker_file_chunks VALUES (?,x'01',0,x'01')`,
 	}
 	if got, err := s.StickerFile(ctx, hash[:], stickerFileMax); err != nil || got != nil {
 		t.Fatalf("corrupted cache hit: %d bytes, %v", len(got), err)
+	}
+}
+
+func TestTrimPreviewsKeepsMessagesAndRecentThumbnails(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	s := Store{DB: db, Account: "me"}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const total = keptPreviews + trimBatch + 5
+	if _, err := db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+INSERT INTO ui_media(account,jid,id,kind,embedded,preview,checked) SELECT 'me','chat',i,1,x'01',x'02',9 FROM n`, total); err != nil {
+		t.Fatal(err)
+	}
+	for pass, want := range []bool{true, false, false} {
+		if more, err := s.TrimPreviews(ctx); err != nil || more != want {
+			t.Fatalf("pass %d: more=%v err=%v", pass, more, err)
+		}
+	}
+	var rows, embedded, previews, oldest int
+	if err := db.QueryRow(`SELECT count(*),count(embedded),count(preview),min(CASE WHEN preview IS NOT NULL THEN CAST(id AS INTEGER) END) FROM ui_media`).Scan(&rows, &embedded, &previews, &oldest); err != nil {
+		t.Fatal(err)
+	}
+	if rows != total || embedded != total || previews != keptPreviews || oldest != total-keptPreviews+1 {
+		t.Fatalf("rows=%d embedded=%d previews=%d oldest=%d", rows, embedded, previews, oldest)
 	}
 }

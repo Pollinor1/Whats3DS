@@ -1,4 +1,7 @@
 #include "language.h"
+#ifdef __3DS__
+#include <3ds.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,10 +11,27 @@
 static const char path[] = "sdmc:/3ds/whats3ds/language.txt";
 static size_t current;
 
+// Start in the HOME Menu language until another one is chosen in Settings.
+static void follow_console_language(void) {
+#ifdef __3DS__
+    u8 language = CFG_LANGUAGE_EN;
+    if (R_FAILED(cfguInit())) return;
+    const Result result = CFGU_GetSystemLanguage(&language);
+    cfguExit();
+    if (R_FAILED(result)) return;
+    const char *prefix = language == CFG_LANGUAGE_ES ? "es" : language == CFG_LANGUAGE_PT ? "pt" : "en";
+    for (size_t i = 0; i < COUNT(codes); i++)
+        if (!strncmp(codes[i], prefix, 2)) current = i;
+#endif
+}
+
 void language_load(void) {
     current = 0;
     FILE *file = fopen(path, "r");
-    if (!file) return;
+    if (!file) {
+        follow_console_language();
+        return;
+    }
     char code[34];
     if (fgets(code, sizeof code, file)) {
         code[strcspn(code, "\r\n")] = 0;

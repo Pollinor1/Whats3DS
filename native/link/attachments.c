@@ -1,5 +1,6 @@
 #include "bridge.h"
 #include "view.h"
+#include "voice_player.h"
 #include <3ds.h>
 #include <dirent.h>
 #include <malloc.h>
@@ -12,7 +13,6 @@
 #include <unistd.h>
 #include <ogg/ogg.h>
 #include <opus/opus.h>
-#include <opus/opusfile.h>
 
 enum { photo_limit=768*1024, voice_limit=512*1024, microphone_bytes=512*1024,
        mic_shared_bytes=0x30000, recorded_voice_limit=64*1024, photo_count=64, sticker_count=256 };
@@ -34,15 +34,13 @@ static struct {
     bool opened, active;
 } camera;
 static unsigned long camera_length;
+// The copy of the selected photo that goes to WhatsApp, and its tiny preview.
+static uint8_t *upload_jpeg, *preview_jpeg;
+static unsigned long upload_length, preview_length;
+enum { upload_side = 1024, upload_quality = 72, upload_untouched = 96 << 10 };
 static bool mic_open, mic_unsigned;
 static size_t voice_length, recording_length;
 static unsigned mic_read_offset, mic_data_size;
-static int16_t *samples;
-static unsigned playback_channel, playback_frames, playback_offset;
-static uint64_t playback_started;
-static bool playback_paused;
-enum { playback_rate = 16000, playback_max_seconds = 90 };
-
 static bool jpeg_name(const char *name) {
     const char *dot=strrchr(name,'.');
     return dot && (!strcasecmp(dot,".jpg") || !strcasecmp(dot,".jpeg"));
@@ -77,7 +75,52 @@ static void scan(const char *path,bool descend,bool stickers) {
     }
     closedir(dir);
 }
+static void forget_upload(void) {
+    free(upload_jpeg);
+    free(preview_jpeg);
+    upload_jpeg = preview_jpeg = NULL;
+    upload_length = preview_length = 0;
+}
+
+// Uploading is the slow part, so a second of work here saves many. Small
+// photos, like the ones from the 3DS camera, go out as they are.
+static void prepare_upload(void) {
+    if (upload_jpeg || !count || photos[selected].size <= upload_untouched) return;
+    FILE *file = fopen(photos[selected].path, "rb");
+    if (!file) return;
+    const u64 started = osGetTime();
+    if (link_compact_jpeg(file, NULL, 0, upload_side, upload_quality, &upload_jpeg, &upload_length)) {
+        link_diagnostic("Photo prepared: %lu to %lu bytes in %llu ms\n", (unsigned long)photos[selected].size,
+                        upload_length, (unsigned long long)(osGetTime() - started));
+        if (upload_length >= (unsigned long)photos[selected].size) forget_upload();
+    }
+    fclose(file);
+}
+
+static void prepare_preview(void) {
+    if (preview_jpeg) return;
+    enum { side = 100, quality = 50 };
+    if (camera_jpeg || upload_jpeg) {
+        link_compact_jpeg(NULL, camera_jpeg ? camera_jpeg : upload_jpeg, camera_jpeg ? camera_length : upload_length,
+                          side, quality, &preview_jpeg, &preview_length);
+        return;
+    }
+    FILE *file = count ? fopen(photos[selected].path, "rb") : NULL;
+    if (!file) return;
+    link_compact_jpeg(file, NULL, 0, side, quality, &preview_jpeg, &preview_length);
+    fclose(file);
+}
+
+static bool display_photo(void) {
+    FILE *file = count ? fopen(photos[selected].path, "rb") : NULL;
+    if (!file) return false;
+    const U32 size = link_display_jpeg(file);
+    fclose(file);
+    return size != 0;
+}
+
 static void gallery(bool stickers) {
+    forget_upload();
     count=selected=0;
     if(stickers) {
         scan("sdmc:/3ds/whats3ds/stickers",true,true);
@@ -216,6 +259,7 @@ static bool open_camera(bool front) {
 static bool capture_photo(void) {
     if (atomic_load(&camera.state) != 2) return false;
     stop_camera_worker();
+    forget_upload();
     free(camera_jpeg);
     camera_jpeg = NULL;
     camera_length = 0;
@@ -274,17 +318,9 @@ static void collect_samples(void) {
     mic_read_offset = (mic_read_offset + available) % mic_data_size;
 }
 
-static void stop_playback(void) {
-    if (!samples) return;
-    CSND_SetPlayState(playback_channel, 0);
-    CSND_UpdateInfo(true);
-    csndExit();
-    linearFree(samples);
-    samples = NULL;
-}
 void link_stop_audio(void) {
     stop_recording();
-    stop_playback();
+    voice_player_stop();
 }
 void link_clear_attachment(void) {
     close_camera();
@@ -294,6 +330,7 @@ void link_clear_attachment(void) {
     voice=NULL;
     voice_length=0;
     count=selected=0;
+    forget_upload();
     free(camera_jpeg);
     camera_jpeg = NULL;
     camera_length = 0;
@@ -383,45 +420,13 @@ static U32 encode_recording(void) {
     return (duration+15999)/16000;
 }
 
-static bool play_remaining(void) {
-    if (playback_offset >= playback_frames) return false;
-    Result result = csndPlaySound(playback_channel, SOUND_ONE_SHOT | SOUND_FORMAT_16BIT,
-                                 playback_rate, 1.0f, 0.0f, samples + playback_offset, NULL,
-                                 (playback_frames - playback_offset) * sizeof *samples);
-    if (R_FAILED(result)) {
-        link_diagnostic("Audio start: result=0x%08lx\n", (unsigned long)result);
-        return false;
-    }
-    playback_started = osGetTime();
-    playback_paused = false;
-    return true;
-}
-
-static unsigned playback_position(void) {
-    return playback_offset + (playback_paused ? 0 : (osGetTime() - playback_started) * playback_rate / 1000);
-}
-
-static U32 toggle_playback(void) {
-    if (!samples) return 0;
-    if (playback_paused) {
-        if (play_remaining()) return 1;
-        stop_playback();
-        return 0;
-    }
-    playback_offset = playback_position() & ~1u;
-    CSND_SetPlayState(playback_channel, 0);
-    CSND_UpdateInfo(true);
-    playback_paused = true;
-    return 2;
-}
-
 U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
     (void)i;
-    if(command >= 0x100 && command-0x100 < count){selected=command-0x100;return count;}
+    if(command >= 0x100 && command-0x100 < count){selected=command-0x100;forget_upload();return count;}
     switch(command) {
     case 1: gallery(false); return count;
-    case 2: if(count)selected=(selected+1)%count; return count;
-    case 3: if(count)selected=(selected+count-1)%count; return count;
+    case 2: if(count)selected=(selected+1)%count; forget_upload(); return count;
+    case 3: if(count)selected=(selected+count-1)%count; forget_upload(); return count;
     case 4: case 11:
         return open_camera(command == 11);
     case 13: {
@@ -430,6 +435,7 @@ U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
         return state;
     }
     case 14: return capture_photo();
+    case 15: return display_photo();
     case 5: {
         link_clear_attachment();
         if (!mic_memory) return 0;
@@ -467,9 +473,9 @@ U32 i3_ctr9_attachcmd(wasmModuleInstance *i,U32 command) {
     case 6: return encode_recording();
     case 10: collect_samples(); return recording_length;
     case 7: link_clear_attachment(); return 1;
-    case 8: stop_playback(); return 1;
+    case 8: voice_player_stop(); return 1;
     case 9: gallery(true); return count;
-    case 12: return toggle_playback();
+    case 12: return voice_player_toggle();
     default: return 0;
     }
 }
@@ -497,7 +503,23 @@ U32 i3_ctr10_attachread(wasmModuleInstance *i,U32 kind,U32 ptr,U32 size) {
         memcpy(link_buffer(i, ptr, size), camera_jpeg, size);
         return size;
     }
+    if (kind == 7) {
+        prepare_preview();
+        if (!ptr) return preview_length;
+        if (!preview_jpeg || size != preview_length) return 0;
+        memcpy(link_buffer(i, ptr, size), preview_jpeg, size);
+        return size;
+    }
     if(!count)return 0;
+    if (kind == 1) {
+        prepare_upload();
+        if (upload_jpeg) {
+            if (!ptr) return upload_length;
+            if (size != upload_length) return 0;
+            memcpy(link_buffer(i, ptr, size), upload_jpeg, size);
+            return size;
+        }
+    }
     unsigned photo_index=selected;
     if(kind>=4 && kind<=6) {
         int index=(int)selected+(int)kind-5;
@@ -527,69 +549,12 @@ U32 i3_ctr10_attachread(wasmModuleInstance *i,U32 kind,U32 ptr,U32 size) {
 }
 
 U32 i3_ctr10_voicebegin(wasmModuleInstance *i,U32 ptr,U32 size) {
-    stop_playback();
+    voice_player_stop();
     if (!size || size > voice_limit) return 0;
-    int error;
-    OggOpusFile *player = op_open_memory(link_buffer(i, ptr, size), size, &error);
-    if (!player) {
-        link_diagnostic("Voice decode: opusfile=%d\n", error);
-        return 0;
-    }
-
-    ogg_int64_t total = op_pcm_total(player, -1);
-    if (total <= 0 || total > (ogg_int64_t)48000 * playback_max_seconds) {
-        op_free(player);
-        return 0;
-    }
-    unsigned capacity = ((unsigned)total + 2) / 3;
-    int16_t *pcm = linearAlloc(capacity * sizeof *pcm);
-    if (!pcm) {
-        op_free(player);
-        return 0;
-    }
-
-    unsigned frames = 0, phase = 0;
-    int16_t chunk[1920];
-    int decoded;
-    while ((decoded = op_read_stereo(player, chunk, 1920)) > 0) {
-        for (int n = 0; n < decoded; ++n) {
-            if (phase == 0 && frames < capacity)
-                pcm[frames++] = ((int)chunk[n * 2] + chunk[n * 2 + 1]) / 2;
-            phase = (phase + 1) % 3;
-        }
-    }
-    op_free(player);
-    if (decoded < 0 || !frames) {
-        linearFree(pcm);
-        return 0;
-    }
-
-    Result result = csndInit();
-    if (R_FAILED(result) || !csndChannels) {
-        link_diagnostic("Audio initialize: result=0x%08lx\n", (unsigned long)result);
-        if (R_SUCCEEDED(result)) csndExit();
-        linearFree(pcm);
-        return 0;
-    }
-    playback_channel = __builtin_ctz(csndChannels);
-    playback_frames = frames;
-    playback_offset = 0;
-    samples = pcm;
-    GSPGPU_FlushDataCache(samples, frames * sizeof *samples);
-    if (!play_remaining()) {
-        stop_playback();
-        return 0;
-    }
-    return 1;
+    return voice_player_start(link_buffer(i, ptr, size), size);
 }
 
 U32 i3_ctr9_voicetick(wasmModuleInstance *i) {
     (void)i;
-    if (!samples) return 0;
-    unsigned position = playback_position();
-    if (position >= playback_frames) {
-        stop_playback();
-        return 0;
-    }
-    return 1 + position * 100 / playback_frames;
+    return voice_player_tick();
 }

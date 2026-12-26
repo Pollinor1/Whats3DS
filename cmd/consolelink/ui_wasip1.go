@@ -47,6 +47,8 @@ const (
 	refresh     = 256
 	earlierText = 0x400000
 	laterText   = 0x800000
+	// The low byte holds the number of rows, plus 128.
+	scrollChats = 0x40000000
 )
 
 // Keep the search actions in sync with native/link/view.h.
@@ -64,8 +66,6 @@ type messageResults struct {
 	more   bool
 	hits   []inbox.MessageMatch
 }
-
-var bahiaTime = time.FixedZone("BRT", -3*60*60)
 
 type stickerPlayback struct {
 	frames []inbox.StickerFrame
@@ -91,7 +91,17 @@ type cachedAvatar struct {
 }
 
 func chatTime(stamp int64) string {
-	return time.Unix(stamp, 0).In(bahiaTime).Format("15:04")
+	return time.Unix(stamp, 0).In(localZone).Format("15:04")
+}
+
+// listTime shows the hour for today's chats and the date for older ones.
+func listTime(stamp int64, now time.Time) string {
+	today := time.Unix(serverNow(now), 0).In(localZone)
+	at := time.Unix(stamp, 0).In(localZone)
+	if at.Year() == today.Year() && at.YearDay() == today.YearDay() {
+		return at.Format("15:04")
+	}
+	return at.Format("02/01")
 }
 
 type chatDrafts map[string]string
@@ -118,7 +128,7 @@ func (d chatDrafts) finish(chat, text string, err error) {
 	}
 }
 
-func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s inbox.Store, once *whatsapp.OncePhotos, feed *historyFeed, reports chan error, updateFilename string, initialUpdate updateCheck) error {
+func workspace(parent context.Context, c *whatsmeow.Client, h, photoClient *http.Client, s inbox.Store, once *whatsapp.OncePhotos, feed *historyFeed, reports chan error, updateFilename string, initialUpdate updateCheck) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	started := time.Now()
@@ -161,7 +171,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	viewerDone := make(chan viewerResult, 1)
 	var viewer photoViewer
 	var imageTarget, audioTarget inbox.MediaKey
-	attachments := attachments{store: s, stickerJobs: make(chan stickerRequest, 1), stickerResults: make(chan stickerResult), jobs: make(chan attachmentJob, 1), results: make(chan attachmentResult, 1)}
+	attachments := attachments{store: s, stickerJobs: make(chan stickerRequest, 1), stickerResults: make(chan stickerResult), jobs: make(chan attachmentJob, 4), results: make(chan attachmentResult, 1)}
 	go attachments.loadStickers(ctx, c, feed)
 	attachmentsStopped := make(chan struct{})
 	go func() { defer close(attachmentsStopped); attachments.run(ctx, c, s, feed) }()
@@ -196,6 +206,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				return
 			case now := <-expireNow:
 				more, err := s.ExpireMessages(ctx, inbox.HistoryCutoff(now))
+				if err == nil && !more {
+					more, err = s.TrimPreviews(ctx)
+				}
 				delay := time.Hour
 				if err != nil && ctx.Err() == nil {
 					fmt.Printf("Expire local messages: %v\n", err)
@@ -239,9 +252,12 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					return
 				}
 			case jid := <-jobs:
-				err := feed.withBudget(ctx, 25*time.Second, func(work context.Context) error {
-					return whatsapp.RefreshAvatar(work, c, h, s, jid)
-				})
+				// Profile photos are small. Let one through between history
+				// batches instead of waiting for the whole sync.
+				refresh := func(work context.Context) error {
+					return whatsapp.RefreshAvatar(work, c, photoClient, s, jid)
+				}
+				err := feed.withTurn(ctx, 10*time.Second, refresh, refresh)
 				if err != nil {
 					select {
 					case reports <- fmt.Errorf("profile photo: %w", err):
@@ -444,6 +460,15 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 	}()
 	var chats, visibleChats []inbox.Chat
+	var moreChats bool
+	var window chatWindow
+	var messages messagePage
+	var sentStamp int64
+	var statusUntil time.Time
+	previews := make(map[inbox.MediaKey][]byte, 2*inbox.ViewMediaSlots)
+	if zone, err := s.ClockZone(ctx); err == nil {
+		setLocalZone(zone)
+	}
 	var results *messageResults
 	var search, selected, status, sentDraft, sentChat string
 	drafts := make(chatDrafts)
@@ -455,6 +480,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	updateStatus := initialUpdate.status()
 	var checkingUpdate, downloadingUpdate bool
 	nextUpdateCheck := time.Now().Add(updateCheckInterval)
+	if initialUpdate.pending {
+		nextUpdateCheck = time.Now().Add(3 * time.Minute)
+	}
 	updateResults := make(chan updateCheck, 1)
 	updateDone := make(chan error, 1)
 	if updateFilename == "" {
@@ -466,10 +494,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		UpdateStatus: updateStatus, CanUpdate: update.Name != "",
 	}).Encode()
 	render(unsafe.SliceData(opening), uint32(len(opening)), nil, 0, nil, 0)
-	var readVersion, chatVersion, reconciledVersion uint64
-	var chatOffset, chatFilter int
-	var chatSearch string
-	var haveChats, haveView, reconciled bool
+	var readVersion, reconciledVersion uint64
+	var haveView, reconciled bool
 	var retryRead bool
 	retryReading := func() {
 		if !retryRead {
@@ -498,6 +524,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 	var maxLoop time.Duration
 	samples := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}, {Name: "/gc/heap/live:bytes"}, {Name: "/memory/classes/total:bytes"}}
 	var avatarPending, mediaPending bool
+	var avatarsAt time.Time
+	var avatarAhead int
 	var mediaEmbedded bool
 	var pictureToLoad inbox.MediaKey
 	embeddedMisses := make(map[inbox.MediaKey]struct{}, inbox.ViewMessages)
@@ -569,6 +597,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		if message, changed := attachments.tick(); changed {
 			if message != "" {
 				status = message
+				statusUntil = time.Now().Add(3 * time.Second)
+			}
+			if attachments.photoFailed {
+				attachments.photoFailed = false
+				if drafts[attachments.photoChat] == "" {
+					drafts.set(attachments.photoChat, attachments.photoCaption)
+				}
 			}
 			viewDirty = true
 		}
@@ -580,8 +615,14 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			sending := action == 5 && attachments.mode != attachFiles && attachments.mode != attachRecording ||
 				action >= 20 && action < 20+inbox.ViewStickerSlots
 			if !sending || online {
+				photoBefore := attachments.photoPending
 				if updated := attachments.action(ctx, action, selected, drafts[selected]); updated != "" {
 					drafts.set(selected, updated)
+				}
+				if attachments.photoPending && !photoBefore {
+					// The caption went with the photo.
+					drafts.set(selected, "")
+					older = 0
 				}
 				if attachments.mode == attachClosed && attachments.label != "" {
 					status = attachments.label
@@ -592,11 +633,21 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			viewDirty = true
 			key = 0
 		}
+		if key&scrollChats != 0 {
+			rows := int(key&0xff) - 128
+			if rows < 0 || moreChats {
+				offset = max(0, offset+rows)
+				avatarAhead = 0
+			}
+			lastInput = time.Now()
+			viewDirty = true
+			key = 0
+		}
 		if key == 0x8000000 && selected == layoutChat && attachments.mode == attachClosed {
 			if !starPending {
 				var id string
 				for _, visibleID := range layoutIDs {
-					if visibleID != "" {
+					if visibleID != "" && visibleID != sendingID {
 						id = visibleID
 					}
 				}
@@ -647,6 +698,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			if attachments.playing && attachments.playTarget == audioTarget {
 				attachments.togglePlayer()
 				status = ""
+			} else if attachments.replay(audioTarget) {
+				status = ""
 			} else if !attachments.loading && online {
 				attachments.stopPlayer()
 				attachments.loading = true
@@ -661,7 +714,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			return nil
 		}
 		now := time.Now()
-		if online && haveView && updateFilename != "" && !checkingUpdate && update.Name == "" && !now.Before(nextUpdateCheck) {
+		if online && haveView && updateFilename != "" && !feed.importing.Load() && now.Sub(lastInput) >= 5*time.Second && !checkingUpdate && update.Name == "" && !now.Before(nextUpdateCheck) {
 			checkingUpdate = true
 			updateStatus = "Checking for updates..."
 			viewDirty = true
@@ -669,7 +722,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				work, stop := context.WithTimeout(ctx, 20*time.Second)
 				defer stop()
 				asset, err := checkUpdate(work, h, updateFilename)
-				updateResults <- updateCheck{asset, err}
+				updateResults <- updateCheck{asset: asset, err: err}
 			}()
 		}
 		select {
@@ -732,6 +785,12 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			if online {
 				feed.exhausted, feed.retryDelay = false, 0
 				backgroundAt = now.Add(10 * time.Second)
+				avatarsAt = now.Add(2 * time.Second)
+				if zone, ok := clockZone(c.ConsoleServerTimeOffset()); ok && setLocalZone(zone) {
+					if err := s.SaveClockZone(ctx, zone); err != nil {
+						fmt.Printf("Save clock zone: %v\n", err)
+					}
+				}
 				syncOnConnect, pinRetryAt = true, time.Time{}
 				reconcileAt = backgroundAt
 				maintenanceAt = backgroundAt
@@ -741,7 +800,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		wasOnline = online
 		importing := feed.importing.Load()
 		if importing && online && !stale {
-			if age := feed.batchAge(now); age != lastBatchAge {
+			// Whole-second steps would redraw the top screen all through a sync.
+			if age := feed.batchAge(now) / 5 * 5; age != lastBatchAge {
 				lastBatchAge, viewDirty = age, true
 			}
 		}
@@ -796,6 +856,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				cancelMedia = nil
 			}
 			mediaPending = false
+			delete(previews, result.key)
 			if (result.animate || result.animationRead || len(result.frames) > 1) && result.key.JID == selected && slices.Contains(layoutIDs[:], result.key.ID) {
 				if len(result.frames) > 1 {
 					animations[result.key] = &stickerPlayback{frames: result.frames, slot: -1, next: now.Add(result.frames[0].Delay)}
@@ -836,6 +897,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			viewDirty = true
 		default:
 		}
+		if (status == "Sent to WhatsApp" || status == "Photo sent") && now.After(statusUntil) {
+			status, viewDirty = "", true
+		}
 		select {
 		case err := <-sent:
 			pending = false
@@ -848,6 +912,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				status = "Send unconfirmed; check phone"
 			} else {
 				status = "Sent to WhatsApp"
+				statusUntil = now.Add(3 * time.Second)
 			}
 			viewDirty = true
 		default:
@@ -954,7 +1019,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				}
 			default:
 				if key == searchMessages {
-					buf := make([]byte, 121)
+					buf := make([]byte, inbox.ViewDraft)
 					n := compose(unsafe.SliceData(buf), uint32(len(buf)))
 					if n >= 0 && n < int32(len(buf)) {
 						results = &messageResults{query: strings.TrimSpace(string(buf[:n]))}
@@ -979,7 +1044,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		if key&0x4000 != 0 {
 			composing = false
-			buf := make([]byte, 121)
+			buf := make([]byte, inbox.ViewDraft)
 			n := compose(unsafe.SliceData(buf), uint32(len(buf)))
 			if n >= 0 && n < int32(len(buf)) {
 				search = strings.TrimSpace(string(buf[:n]))
@@ -1013,14 +1078,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		if key&prev != 0 {
 			offset = max(0, offset-inbox.ViewRows)
 		}
-		if key&next != 0 && len(chats) == inbox.ViewRows {
+		if key&next != 0 && moreChats {
 			offset += inbox.ViewRows
-		}
-		if key&4096 != 0 && len(chats) == inbox.ViewRows {
-			offset++
-		}
-		if key&8192 != 0 {
-			offset = max(0, offset-1)
 		}
 		previousOffset := older
 		if key&up != 0 {
@@ -1070,7 +1129,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		}
 		if key&send != 0 || (key&1024 != 0 && composing) {
 			composing = false
-			buf := make([]byte, 121)
+			buf := make([]byte, inbox.ViewDraft)
 			n := compose(unsafe.SliceData(buf), uint32(len(buf)))
 			if n >= 0 && n < int32(len(buf)) {
 				draft := string(buf[:n])
@@ -1081,7 +1140,8 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					} else if pending {
 						status = "Sending previous message..."
 					} else {
-						sentChat, sentDraft = selected, draft
+						sentChat, sentDraft, sentStamp = selected, draft, serverNow(now)
+						older = 0
 						sendJobs <- [2]string{selected, draft}
 						pending = true
 						status = "Sending..."
@@ -1155,23 +1215,22 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 		mediaRetryDue := !previewRetryAt.IsZero() && !now.Before(previewRetryAt) && online && viewer.ctx == nil && !recovering && !pending && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && !oncePending
 		avatarReadDue := !avatarReadAt.IsZero() && !now.Before(avatarReadAt) && viewer.ctx == nil
 		dbChanged := (readVersion != version || retryRead) && !now.Before(nextRead)
-		if !composing && (!retryRead || !now.Before(nextRead)) &&
+		// Show replies that arrive while the keyboard is open.
+		if (!composing || dbChanged && !importing) && (!retryRead || !now.Before(nextRead)) &&
 			(!haveView || viewDirty || forceDraw || key != 0 || dbChanged || maintenanceDue || mediaRetryDue || avatarReadDue) {
 			viewStarted := time.Now()
-			if !haveChats || chatVersion != version || chatOffset != offset || chatFilter != filter || chatSearch != search {
-				page, err := s.Chats(ctx, offset, filter, search)
-				if errors.Is(err, inbox.ErrStorageMemory) {
-					retryReading()
-					continue
-				}
-				if err != nil {
-					return fmt.Errorf("load conversations: %w", err)
-				}
-				chats, haveChats = page, true
-				chatVersion, chatOffset, chatFilter, chatSearch = version, offset, filter, search
+			page, more, err := window.page(ctx, s.ChatPage, version, offset, filter, search, importing)
+			if errors.Is(err, inbox.ErrStorageMemory) {
+				retryReading()
+				continue
 			}
-			if len(chats) == 0 && offset > 0 {
-				offset--
+			if err != nil {
+				return fmt.Errorf("load conversations: %w", err)
+			}
+			chats, moreChats = page, more
+			if len(chats) < inbox.ViewRows && offset > 0 {
+				// The list got shorter, or a fast swipe went past its end.
+				offset = max(0, offset-max(1, inbox.ViewRows-len(chats)))
 				continue
 			}
 			if selected == "" && len(chats) > 0 {
@@ -1213,12 +1272,12 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			for row, ch := range chats {
 				stamp := ""
 				if ch.Stamp > 0 {
-					stamp = chatTime(ch.Stamp)
+					stamp = listTime(ch.Stamp, now)
 				}
 				view.Chats = append(view.Chats, inbox.ViewChat{Name: ch.Name, Preview: ch.Preview, Stamp: stamp, Unread: ch.Unread, Group: strings.HasSuffix(ch.JID, "@g.us"), Pinned: ch.Pinned})
 				if photo, checked, err := avatarFor(ch.JID); err == nil {
 					inbox.PutViewAvatar(photos, row, photo)
-					if avatarTarget == "" && now.After(avatarRetry[ch.JID]) && now.Unix()-checked >= 3600 {
+					if avatarTarget == "" && now.After(avatarRetry[ch.JID]) && whatsapp.AvatarDue(photo, checked, now.Unix()) {
 						avatarTarget = ch.JID
 					}
 				}
@@ -1243,7 +1302,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 						return fmt.Errorf("mark conversation read: %w", err)
 					}
 				}
-				msgs, err := s.Messages(ctx, selected, older)
+				msgs, err := messages.load(ctx, s, version, selected, older)
 				if errors.Is(err, inbox.ErrStorageMemory) {
 					retryReading()
 					continue
@@ -1253,6 +1312,13 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				if len(msgs) == 0 && older > 0 {
 					older = max(0, older-inbox.ViewMessages)
 					continue
+				}
+				sending := pending && sentChat == selected && older == 0
+				if attachments.photoPending && attachments.photoChat == selected && older == 0 {
+					msgs = withSending(msgs, selected, "[Image] "+attachments.photoCaption, attachments.photoStamp)
+				}
+				if sending {
+					msgs = withSending(msgs, selected, sentDraft, sentStamp)
 				}
 				var activeBody string
 				if len(msgs) > 0 {
@@ -1358,7 +1424,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 							audioTarget = mediaKey
 						}
 					}
-					if visibleMask&(1<<index) != 0 && entry.MediaKind == 1 {
+					if visibleMask&(1<<index) != 0 && entry.MediaKind == 1 && m.ID != sendingID {
 						imageTarget = inbox.MediaKey{JID: selected, ID: m.ID}
 					}
 					if viewer.ctx == nil && oncePreview == nil && slot < inbox.ViewMediaSlots && visibleMask&(1<<index) != 0 && m.HasMedia && m.Media.Kind <= 2 {
@@ -1372,7 +1438,17 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 							if (sticker.animated || sticker.animationUnknown) && animationCandidate.ID == "" && !now.Before(animationRetry[mediaKey]) {
 								animationCandidate = mediaKey
 							}
-							if preview, err := s.CachedPreview(ctx, mediaKey); err == nil && len(preview) > 0 {
+							preview, cached := previews[mediaKey]
+							if !cached {
+								preview, _ = s.CachedPreview(ctx, mediaKey)
+								if len(previews) >= 2*inbox.ViewMediaSlots {
+									clear(previews)
+								}
+								if len(preview) > 0 {
+									previews[mediaKey] = preview
+								}
+							}
+							if len(preview) > 0 {
 								inbox.PutViewMedia(photos, int(slot), preview)
 								slot++
 								visiblePreviews++
@@ -1401,6 +1477,10 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					view.Messages = append(view.Messages, entry)
 				}
 				view.Draft = drafts[selected]
+				if sending && view.Draft == sentDraft {
+					// It is already in the conversation. A failed send brings it back.
+					view.Draft = ""
+				}
 			}
 			for id, animation := range animations {
 				if animation.slot < 0 {
@@ -1425,7 +1505,20 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 				mediaEmbedded = pictureEmbedded
 				pictureToLoad = pictureCandidate
 			}
-			if backgroundReady && pictureCandidate.ID == "" && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && avatarTarget != "" {
+			// Get ahead of the scroll: look for photos below the visible rows too.
+			if avatarTarget == "" && idle {
+				for checks := 0; avatarAhead < len(window.rows) && avatarTarget == "" && checks < 3; checks++ {
+					jid := window.rows[avatarAhead].JID
+					avatarAhead++
+					if photo, checked, err := s.Avatar(ctx, jid); err == nil && now.After(avatarRetry[jid]) &&
+						whatsapp.AvatarDue(photo, checked, now.Unix()) {
+						avatarTarget = jid
+					}
+				}
+			}
+			avatarsReady := online && attachments.mode == attachClosed && !attachments.playing && !attachments.loading &&
+				viewer.ctx == nil && !recovering && !composing && !pending && now.After(avatarsAt) && now.Sub(lastInput) >= 700*time.Millisecond
+			if avatarsReady && pictureCandidate.ID == "" && !pinSyncPending && !repairPending && !mediaPending && !avatarPending && avatarTarget != "" {
 				jobs <- avatarTarget
 				avatarPending = true
 			}
@@ -1495,7 +1588,7 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					if hit.Outgoing {
 						sender = ""
 					}
-					date := time.Unix(hit.Stamp, 0).In(bahiaTime).Format("02/01")
+					date := time.Unix(hit.Stamp, 0).In(localZone).Format("02/01")
 					view.Chats = append(view.Chats, inbox.ViewChat{Outgoing: hit.Outgoing, Name: date + "  " + sender, Preview: hit.Excerpt, Stamp: chatTime(hit.Stamp)})
 				}
 			}
@@ -1503,7 +1596,12 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			if scopeChanged || forceDraw || !bytes.Equal(packet, lastPacket) || !bytes.Equal(photos, lastPhotos) {
 				layoutChat, layoutIDs = selected, scopeIDs
 				layoutRevision++
-				render(unsafe.SliceData(packet), uint32(len(packet)), nil, layoutRevision, unsafe.SliceData(photos), uint32(len(photos)))
+				// A nil photo buffer keeps the 100 KB the renderer already has.
+				var pixels []byte
+				if !bytes.Equal(photos, lastPhotos) {
+					pixels = photos
+				}
+				render(unsafe.SliceData(packet), uint32(len(packet)), nil, layoutRevision, unsafe.SliceData(pixels), uint32(len(pixels)))
 				if !firstChat && view.ActiveName != "" {
 					firstChat = true
 					fmt.Printf("First chat submitted to renderer: ms=%d\n", time.Since(started).Milliseconds())
@@ -1529,6 +1627,9 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 			haveView, viewDirty, readVersion = true, false, version
 			retryRead = false
 			nextRead = time.Now().Add(500 * time.Millisecond)
+			if importing {
+				nextRead = time.Now().Add(1500 * time.Millisecond)
+			}
 			if idle && !repairPending {
 				maintenanceAt = now.Add(30 * time.Second)
 			}
@@ -1554,7 +1655,12 @@ func workspace(parent context.Context, c *whatsmeow.Client, h *http.Client, s in
 					unsafe.SliceData(lastPhotos), uint32(len(lastPhotos)))
 			}
 		}
-		time.Sleep(16 * time.Millisecond)
+		// Give the CPU back while nobody is using the console.
+		if now.Sub(lastInput) < 3*time.Second || attachments.mode != attachClosed || len(animations) > 0 {
+			time.Sleep(12 * time.Millisecond)
+		} else {
+			time.Sleep(30 * time.Millisecond)
+		}
 	}
 	return ctx.Err()
 }

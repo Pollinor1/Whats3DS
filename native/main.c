@@ -1,5 +1,6 @@
 #include <3ds.h>
 #include <citro2d.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,11 +14,13 @@
 
 enum {
     ACTIVE_CHAT = VIEW_ROWS,
-    ROW_Y = 65,
-    ROW_H = 43,
-    BAR_Y = 195,
-    KEYBOARD_Y = 52,
-    KEY_H = 44
+    TABS_Y = 31,
+    ROW_Y = 55,
+    ROW_H = CHAT_ROW_HEIGHT,
+    BAR_Y = ROW_Y + VIEW_ROWS * ROW_H,
+    KEYBOARD_Y = 48,
+    KEY_H = 48,
+    BUTTON_H = 44
 };
 
 typedef struct {
@@ -38,6 +41,10 @@ static Chat active_chat;
 int link_mode(const char *launch_path);
 static bool ui_open;
 static LinkView live;
+// Each screen is drawn only when something on it changed. Typing or browsing
+// the list used to lay out the whole conversation again.
+static bool top_dirty = true, bottom_dirty = true;
+static struct { int x, y, w, h; } pressed;
 static uint8_t live_avatars[(VIEW_ROWS+1)*VIEW_AVATAR_STRIDE];
 static C3D_Tex avatar_tex[VIEW_ROWS+1];
 static bool avatar_ready[VIEW_ROWS+1];
@@ -73,9 +80,9 @@ static bool editing, shift;
 static KeyboardPage keyboard_page;
 static unsigned text_page;
 static bool text_more;
-static C2D_TextBuf textbuf, measurebuf;
+static C2D_TextBuf textbuf;
 static u32 background, surface, ink, muted, accent, tint;
-static u32 selected_row, receipt_color, quote_color, quote_fill, sent_time, danger;
+static u32 selected_row, receipt_color, divider, quote_fill, sent_time, danger;
 static u32 header, header_ink, header_action, tab_inactive, wallpaper, outgoing, action_fill;
 static bool light_theme;
 static const char theme_path[] = "sdmc:/3ds/whats3ds/theme.txt";
@@ -98,24 +105,24 @@ static bool save_theme(bool light) {
 
 static void apply_theme(bool light) {
     light_theme = light;
-    background = light ? C2D_Color32(240,242,245,255) : C2D_Color32(16,26,34,255);
-    surface = light ? C2D_Color32(255,255,255,255) : C2D_Color32(29,45,55,255);
-    ink = light ? C2D_Color32(17,27,33,255) : C2D_Color32(237,245,244,255);
-    muted = light ? C2D_Color32(84,101,111,255) : C2D_Color32(176,196,195,255);
-    accent = light ? C2D_Color32(0,112,93,255) : C2D_Color32(111,222,173,255);
-    tint = light ? C2D_Color32(211,241,231,255) : C2D_Color32(32,91,77,255);
-    selected_row = light ? C2D_Color32(240,245,244,255) : C2D_Color32(46,62,69,255);
+    background = light ? C2D_Color32(240,242,245,255) : C2D_Color32(12,20,26,255);
+    surface = light ? C2D_Color32(255,255,255,255) : C2D_Color32(32,45,53,255);
+    ink = light ? C2D_Color32(17,27,33,255) : C2D_Color32(240,244,245,255);
+    muted = light ? C2D_Color32(84,101,111,255) : C2D_Color32(168,183,190,255);
+    accent = light ? C2D_Color32(0,112,93,255) : C2D_Color32(74,217,140,255);
+    tint = light ? C2D_Color32(211,241,231,255) : C2D_Color32(16,82,66,255);
+    selected_row = light ? C2D_Color32(228,238,236,255) : C2D_Color32(38,56,65,255);
     receipt_color = light ? C2D_Color32(0,135,190,255) : C2D_Color32(104,209,250,255);
-    quote_color = light ? accent : C2D_Color32(135,206,250,255);
-    quote_fill = light ? C2D_Color32(211,242,195,255) : C2D_Color32(26,74,63,255);
-    sent_time = light ? muted : C2D_Color32(195,212,209,255);
+    quote_fill = light ? C2D_Color32(211,242,195,255) : C2D_Color32(12,66,54,255);
+    sent_time = light ? muted : C2D_Color32(188,214,207,255);
     header = light ? C2D_Color32(0,128,105,255) : surface;
     header_ink = light ? surface : ink;
     header_action = light ? surface : accent;
-    tab_inactive = light ? C2D_Color32(195,230,223,255) : ink;
+    tab_inactive = light ? C2D_Color32(195,230,223,255) : muted;
     wallpaper = light ? C2D_Color32(239,234,226,255) : background;
     outgoing = light ? C2D_Color32(225,255,199,255) : tint;
-    action_fill = light ? C2D_Color32(0,168,132,255) : tint;
+    action_fill = light ? C2D_Color32(0,168,132,255) : C2D_Color32(0,150,112,255);
+    divider = light ? C2D_Color32(228,232,233,255) : C2D_Color32(28,39,46,255);
     danger = light ? C2D_Color32(255,216,215,255) : C2D_Color32(115,49,56,255);
 }
 
@@ -123,90 +130,156 @@ static void box(int x, int y, int w, int h, u32 color) {
     C2D_DrawRectSolid(x, y, 0, w, h, color);
 }
 
-static void rounded(int x, int y, int w, int h, int r, u32 color) {
-    box(x + r, y, w - 2 * r, h, color);
-    box(x, y + r, w, h - 2 * r, color);
-    C2D_DrawCircleSolid(x + r, y + r, 0, r, color);
-    C2D_DrawCircleSolid(x + w - r, y + r, 0, r, color);
-    C2D_DrawCircleSolid(x + r, y + h - r, 0, r, color);
-    C2D_DrawCircleSolid(x + w - r, y + h - r, 0, r, color);
-}
+// How far each row of a rounded corner starts from the edge.
+static uint8_t corner_inset[21][20];
 
-// Mixed text runs share measurement and rendering. Ordinary text is parsed
-// once per run; the GPU atlas covers frequent emoji without a large font.
-static float text_run(const char *s,C2D_TextBuf buf,float x,float y,float size,u32 color,bool draw) {
-    C2D_Text text;
-    C2D_TextParse(&text,buf,s);
-    float w,h; C2D_TextGetDimensions(&text,size,size,&w,&h);
-    if(draw) C2D_DrawText(&text,C2D_WithColor,x,y,0,size,size,color);
-    return w;
-}
-static float mixed_text(const char *s,C2D_TextBuf buf,float x,float y,float size,u32 color,bool draw) {
-    if(emoji_ready) {
-        char run[160];size_t used=0;
-        float start=x;
-        while(*s) {
-            size_t n;unsigned scalar=utf8_scalar(s,&n);
-            int id=emoji_token(s,&n);
-            if(id>=0) {
-                if(used){run[used]=0;x+=text_run(run,buf,x,y,size,color,draw);used=0;}
-                if(draw)emoji_draw(id,x,y+1,size*1.75f);
-                x+=28*size;
-                s+=n;
-                continue;
-            }
-            // Unsupported joiners/variation selectors should not add tofu.
-            if(scalar==0x200d || scalar==0xfe0f){s+=n;continue;}
-            if(used+n>=sizeof run){run[used]=0;x+=text_run(run,buf,x,y,size,color,draw);used=0;}
-            memcpy(run+used,s,n);used+=n;s+=n;
+static void prepare_corners(void) {
+    for (int r = 1; r <= 20; ++r)
+        for (int row = 0; row < r; ++row) {
+            const float up = r - row - .5f;
+            corner_inset[r][row] = (uint8_t)(r - sqrtf(r * r - up * up) + .5f);
         }
-        if(used){run[used]=0;x+=text_run(run,buf,x,y,size,color,draw);}
-        return x-start;
+}
+
+// Circles use a different GPU mode than rectangles, and each switch submits a
+// batch. Plain strips keep a whole screen of buttons in a single one.
+static void rounded(int x, int y, int w, int h, int r, u32 color) {
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    if (r > 20) r = 20;
+    for (int row = 0; row < r;) {
+        const int inset = corner_inset[r][row];
+        int end = row + 1;
+        while (end < r && corner_inset[r][end] == inset) ++end;
+        box(x + inset, y + row, w - 2 * inset, end - row, color);
+        box(x + inset, y + h - end, w - 2 * inset, end - row, color);
+        row = end;
     }
-    return text_run(s,buf,x,y,size,color,draw);
+    if (h > 2 * r) box(x, y + r, w, h - 2 * r, color);
 }
-static void label(int x, int y, const char *s, u32 color, float size) {
-    mixed_text(s,textbuf,x,y,size,color,true);
+
+// Looking a character up in the system font walks its tables every time.
+// Remember the advances; measuring text is then a plain sum.
+static float glyph_advance(unsigned scalar) {
+    static float latin[0x250];
+    static struct { unsigned scalar; float advance; } others[256];
+    float *slot = scalar < 0x250 ? &latin[scalar] : &others[scalar % 256].advance;
+    if (*slot && (scalar < 0x250 || others[scalar % 256].scalar == scalar)) return *slot;
+    const int index = C2D_FontGlyphIndexFromCodePoint(NULL, scalar);
+    const float scale = 30.0f / fontGetGlyphInfo(fontGetSystemFont())->cellHeight;
+    if (scalar >= 0x250) others[scalar % 256].scalar = scalar;
+    return *slot = C2D_FontGetCharWidthInfo(NULL, index)->charWidth * scale;
 }
+
+// Return how many bytes fit, always at the end of a whole character or emoji.
+static size_t measure(const char *s, float limit, float *width) {
+    size_t used = 0;
+    float total = 0;
+    while (s[used]) {
+        size_t n;
+        const unsigned scalar = utf8_scalar(s + used, &n);
+        float advance;
+        if (emoji_token(s + used, &n) >= 0) advance = 14;
+        else if (emoji_ready && (scalar == 0x200d || scalar == 0xfe0f)) advance = 0;
+        else advance = glyph_advance(scalar) * .5f;
+        if (total + advance > limit) break;
+        total += advance;
+        used += n;
+    }
+    if (width) *width = total;
+    return used;
+}
+
+// The same labels are drawn frame after frame. Keep them parsed, and start
+// over when the glyph buffer fills up. Drawing copies the glyphs at once.
+enum { TEXT_GLYPHS = 2560, TEXT_RUNS = 256 };
+static struct { u64 key; C2D_Text text; } parsed[TEXT_RUNS];
+
+static void forget_text(void) {
+    memset(parsed, 0, sizeof parsed);
+    C2D_TextBufClear(textbuf);
+}
+
+static float draw_run(const char *s, float x, float y, float size, u32 color) {
+    u64 key = 14695981039346656037ULL;
+    size_t length = 0;
+    for (; s[length]; ++length) key = (key ^ (uint8_t)s[length]) * 1099511628211ULL;
+    if (!length) return 0;
+    if (!key) key = 1;
+    unsigned slot = (unsigned)(key >> 32) % TEXT_RUNS;
+    if (parsed[slot].key != key) {
+        if (C2D_TextBufGetNumGlyphs(textbuf) + length > TEXT_GLYPHS) forget_text();
+        C2D_TextParse(&parsed[slot].text, textbuf, s);
+        parsed[slot].key = key;
+    }
+    float width, height;
+    C2D_TextGetDimensions(&parsed[slot].text, size, size, &width, &height);
+    C2D_DrawText(&parsed[slot].text, C2D_WithColor, x, y, 0, size, size, color);
+    return width;
+}
+
+static void label(int left, int y, const char *s, u32 color, float size) {
+    if (!emoji_ready) {
+        draw_run(s, left, y, size, color);
+        return;
+    }
+    char run[160];
+    size_t used = 0;
+    float x = left;
+    while (*s) {
+        size_t n;
+        const unsigned scalar = utf8_scalar(s, &n);
+        const int id = emoji_token(s, &n);
+        const bool joiner = id < 0 && (scalar == 0x200d || scalar == 0xfe0f);
+        if (used && (id >= 0 || used + n >= sizeof run)) {
+            run[used] = 0;
+            x += draw_run(run, x, y, size, color);
+            used = 0;
+        }
+        if (id >= 0) {
+            emoji_draw(id, x, y + 1, size * 1.75f);
+            x += 28 * size;
+        } else if (!joiner) {
+            // Unsupported joiners and variation selectors should not add tofu.
+            memcpy(run + used, s, n);
+            used += n;
+        }
+        s += n;
+    }
+    if (used) {
+        run[used] = 0;
+        draw_run(run, x, y, size, color);
+    }
+}
+
+// Widths are for text at half size.
 static float width(const char *s) {
-    C2D_TextBufClear(measurebuf);
-    return mixed_text(s,measurebuf,0,0,.5f,0,false);
+    float total;
+    measure(s, 1e9f, &total);
+    return total;
 }
 
-// Fit a UTF-8 prefix without reparsing every progressively shorter string.
 static void fit_text(char *s, float max_width) {
-    size_t n=strlen(s);
-    if (!n || width(s)<=max_width) return;
-    size_t lo=0,hi=n;
-    while (lo<hi) {
-        size_t mid=(lo+hi+1)/2, end=mid;
-        while (end && ((unsigned char)s[end]&0xc0)==0x80) --end;
-        char saved=s[end]; s[end]=0;
-        bool fits=width(s)<=max_width;
-        s[end]=saved;
-        if (fits) lo=mid; else hi=mid-1;
-    }
-    while (lo && ((unsigned char)s[lo]&0xc0)==0x80) --lo;
-    for (size_t start=0;start<lo;) {
-        size_t length;
-        emoji_token(s+start,&length);
-        if (start+length>lo) lo=start;
-        else start+=length;
-    }
-    s[lo]=0;
+    s[measure(s, max_width, NULL)] = 0;
 }
 
-static const char *wrap_line(char *line, const char *s) {
-    size_t available = strcspn(s, "\n");
-    memcpy(line, s, available);
-    line[available] = 0;
-    fit_text(line, 270 / 1.1f);
-    size_t n = strlen(line);
-    if (!n && available) {
-        emoji_token(s, &n);
-        memcpy(line, s, n);
-        line[n]=0;
-    }
+// Shorten a line that doesn't fit and say so.
+static void ellipsize(char *s, size_t size, float max_width) {
+    const size_t whole = strlen(s);
+    if (measure(s, max_width, NULL) == whole) return;
+    size_t n = measure(s, max_width - width("..."), NULL);
+    if (n + 4 > size) return;
+    while (n && s[n - 1] == ' ') --n;
+    memcpy(s + n, "...", 4);
+}
+
+static const char *wrap_line(char *line, const char *s, float max_width) {
+    const size_t available = strcspn(s, "\n");
+    size_t n = measure(s, max_width, NULL);
+    if (n > available) n = available;
+    if (!n && available) emoji_token(s, &n);
+    memcpy(line, s, n);
+    line[n] = 0;
     if (s[n] && s[n] != ' ' && s[n] != '\n') {
         char *space = strrchr(line, ' ');
         if (space && space != line) {
@@ -220,23 +293,65 @@ static const char *wrap_line(char *line, const char *s) {
     return s;
 }
 
+enum { PERSON_COLORS = 10 };
+
+static uint32_t person_hash(const char *name) {
+    uint32_t hash = 2166136261u;
+    while (*name) hash = (hash ^ (uint8_t)*name++) * 16777619u;
+    hash ^= hash >> 15;
+    hash *= 2246822519u;
+    return hash ^ (hash >> 13);
+}
+
+static u32 palette_color(unsigned n) {
+    static const uint8_t dark[PERSON_COLORS][3] = {
+        {255,122,108}, {255,184,76}, {122,220,112}, {70,204,240}, {140,164,255},
+        {206,142,255}, {255,136,204}, {60,222,188}, {240,226,104}, {204,172,140}
+    };
+    static const uint8_t bright[PERSON_COLORS][3] = {
+        {200,44,32}, {166,96,0}, {34,128,36}, {0,112,160}, {56,74,200},
+        {130,52,190}, {190,30,116}, {0,122,100}, {116,106,0}, {112,82,56}
+    };
+    const uint8_t *c = (light_theme ? bright : dark)[n];
+    return C2D_Color32(c[0], c[1], c[2], 255);
+}
+
+// The name picks the color. If someone else in this group already has it,
+// take the next free one, so the first ten people never look alike.
+static u32 person_color(const char *name) {
+    static char group[sizeof live.active_name];
+    static uint32_t owners[PERSON_COLORS];
+    if (strcmp(group, live.active_name)) {
+        snprintf(group, sizeof group, "%s", live.active_name);
+        memset(owners, 0, sizeof owners);
+    }
+    const uint32_t hash = person_hash(name) | 1;
+    for (unsigned n = 0; n < PERSON_COLORS; ++n) {
+        const unsigned slot = (hash / 2 + n) % PERSON_COLORS;
+        if (!owners[slot]) owners[slot] = hash;
+        if (owners[slot] == hash) return palette_color(slot);
+    }
+    return palette_color(hash / 2 % PERSON_COLORS);
+}
+
 static void avatar(int id, int x, int y) {
-    C2D_DrawCircleSolid(x,y,0,15,C2D_Color32(77,127,125,255));
     const uint8_t *photo=live_avatars+id*VIEW_AVATAR_STRIDE;
     if (photo[0] && avatar_ready[id]) {
         C2D_Image image={&avatar_tex[id],&avatar_sub};
         C2D_DrawImageAt(image,x-14,y-14,0,NULL,.7f,.7f);
-    } else {
-        char initial[5]={0};
-        const char *name=id == ACTIVE_CHAT ? live.active_name : live.chats[id].name;
-        if (!*name) initial[0]='?';
-        else {
-            size_t n=1;
-            while (n<4 && ((unsigned char)name[n]&0xc0)==0x80) n++;
-            memcpy(initial,name,n);
-        }
-        label(x-5,y-10,initial,C2D_Color32(255,255,255,255),.58f);
+        return;
     }
+    const char *name=id == ACTIVE_CHAT ? live.active_name : live.chats[id].name;
+    char initial[5]="?";
+    if (*name) {
+        size_t n;
+        utf8_scalar(name,&n);
+        memcpy(initial,name,n);
+        initial[n]=0;
+    }
+    C2D_DrawCircleSolid(x,y,0,14,palette_color(person_hash(name)%PERSON_COLORS));
+    label(x-(int)(width(initial)*1.16f/2),y-9,initial,
+          light_theme ? surface : background,.58f);
 }
 
 // Scale translated controls to their touch targets.
@@ -253,23 +368,31 @@ static void centered(int x, int y, int w, const char *s, u32 color, float size) 
 }
 
 static void status_bar(const char *status, u32 indicator) {
-    const char *credit = tr("Made By Kayk Caputo");
-    const int right = 390 - (int)(width(credit) * .92f);
     char text[121];
     translate_status(text, sizeof text, status);
-    fit_text(text, (right - 31) / .92f);
+    ellipsize(text, sizeof text, 365 / .92f);
     box(0, 222, 400, 18, surface);
     if (*text) {
         C2D_DrawCircleSolid(12, 231, 0, 3, indicator);
         label(21, 223, text, muted, .46f);
     }
-    label(right, 223, credit, muted, .46f);
+}
+
+// A message that is still on its way to WhatsApp.
+static void draw_clock(float x, float y, u32 color, u32 fill) {
+    C2D_DrawCircleSolid(x + 4, y + 4, 0, 5, color);
+    C2D_DrawCircleSolid(x + 4, y + 4, 0, 4, fill);
+    C2D_DrawLine(x + 4, y + 1, color, x + 4, y + 4, color, 1.2f, 0);
+    C2D_DrawLine(x + 4, y + 4, color, x + 7, y + 4, color, 1.2f, 0);
 }
 
 static void draw_tick(float x, float y, u32 color) {
     C2D_DrawLine(x, y + 4, color, x + 3, y + 7, color, 1.4f, 0);
     C2D_DrawLine(x + 3, y + 7, color, x + 9, y, color, 1.4f, 0);
 }
+
+static const float TEXT_WIDTH = 290 / 1.1f;
+enum { LINE_H = 16 };
 
 static void top_screen(void) {
     visible_media=0;
@@ -320,7 +443,7 @@ static void top_screen(void) {
     box(0, 0, 400, 34, header);
     avatar(ACTIVE_CHAT, 19, 17);
     char title[121]; snprintf(title,sizeof title,"%s",live.active_name);
-    fit_text(title,345/1.3f);
+    ellipsize(title,sizeof title,345/1.3f);
     label(41, 4, title, header_ink, .65f);
     text_more = false;
     int bottom = 217;
@@ -356,15 +479,15 @@ static void top_screen(void) {
         if (anchor && text_page == UINT32_MAX) {
             unsigned total = 0;
             for (const char *rest = start; *rest; ++total)
-                rest = wrap_line(lines[0], rest);
+                rest = wrap_line(lines[0], rest, TEXT_WIDTH);
             text_page = total ? (total - 1) / max_lines : 0;
         }
         if (anchor) {
             for (unsigned line = 0; *start && line < text_page * max_lines; ++line)
-                start = wrap_line(lines[0], start);
+                start = wrap_line(lines[0], start, TEXT_WIDTH);
         }
         while (*start && count < max_lines) {
-            start = wrap_line(lines[count++], start);
+            start = wrap_line(lines[count++], start, TEXT_WIDTH);
         }
         if (anchor) text_more = *start != 0;
         int widest = 0;
@@ -386,11 +509,7 @@ static void top_screen(void) {
                      reply->quote_author[0] ? reply->quote_author : tr("Unknown sender"));
             fit_text(author, 270);
             memcpy(excerpt, reply->quote_text, VIEW_QUOTE);
-            fit_text(excerpt, 270);
-            if (strlen(excerpt) < strlen(reply->quote_text)) {
-                fit_text(excerpt, 270 - width("..."));
-                strcat(excerpt, "...");
-            }
+            ellipsize(excerpt, sizeof excerpt, 270);
             int w = (int)(width(author) * .92f) + 12;
             if (w > widest) widest = w;
             w = (int)(width(excerpt) * .92f) + 12;
@@ -399,16 +518,16 @@ static void top_screen(void) {
         int bubble = widest + 22;
         if (bubble < 72)
             bubble = 72;
-        int h = count * 17 + 17 + quote_height + (show_sender ? 15 : 0);
+        int h = count * LINE_H + 17 + quote_height + (show_sender ? 15 : 0);
         // Leave room for the time and delivery ticks on the final line.
-        if (light_theme && count && !has_media && !voice_message) {
+        if (count && !has_media && !voice_message) {
             int with_time = (int)(width(lines[count-1]) * 1.1f) + (m->mine ? 73 : 54);
             if (with_time <= 345) {
                 if (bubble < with_time) bubble = with_time;
-                h -= 9;
+                h -= 11;
             }
         }
-        if(voice_message && h<53)h=53;
+        if (voice_message) h = 49 + (show_sender ? 15 : 0);
         if (has_media) {
             if (bubble < media_side + 16) bubble = media_side + 16;
             h += media_side + 6;
@@ -431,19 +550,23 @@ static void top_screen(void) {
         if (m->mine) {
             stamp_x -= 19;
             u32 tick = m->receipt >= 2 ? receipt_color : muted;
-            draw_tick(x + bubble - 20, bottom - 12, tick);
-            if (m->receipt >= 1) draw_tick(x + bubble - 15, bottom - 12, tick);
+            if (m->receipt == 3) {
+                draw_clock(x + bubble - 18, bottom - 12, sent_time, fill);
+            } else {
+                draw_tick(x + bubble - 20, bottom - 12, tick);
+                if (m->receipt >= 1) draw_tick(x + bubble - 15, bottom - 12, tick);
+            }
         }
         label(stamp_x, bottom - 14, m->stamp,
               m->mine ? sent_time : muted, .43f);
         if (m->media_kind == 3) visible_media |= 1u << i;
         int text_y=bottom-h+2;
         if (show_sender) {
-            label(x + 10, text_y, sender, accent, .48f);
+            label(x + 10, text_y, sender, person_color(m->sender), .48f);
             text_y += 15;
         }
         if (quoted) {
-            u32 stripe = quote_color;
+            const u32 stripe = reply->quote_self ? accent : person_color(author);
             rounded(x + 6, text_y + 1, bubble - 12, 31, 4,
                     m->mine ? quote_fill : background);
             box(x + 6, text_y + 2, 3, 29, stripe);
@@ -476,7 +599,12 @@ static void top_screen(void) {
             } else {
                 C2D_DrawTriangle(x+18,text_y+8,x+18,text_y+20,x+25,text_y+14,ink,ink,ink,0);
             }
-            bounded_label(x+38,text_y+2,bubble-48,m->audio_active && (live.media_flags & AUDIO_LOADING) ? tr("Loading audio...") : body,ink,.50f);
+            // "[Voice message] 24s" reads better without the brackets here.
+            char title[VIEW_BODY_BYTES + 120];
+            const char *end = *body == '[' ? strchr(body, ']') : NULL;
+            if (end) snprintf(title, sizeof title, "%.*s %s", (int)(end - body - 1), body + 1, end + 1);
+            else snprintf(title, sizeof title, "%s", body);
+            bounded_label(x+38,text_y+2,bubble-48,m->audio_active && (live.media_flags & AUDIO_LOADING) ? tr("Loading audio...") : title,ink,.50f);
             C2D_DrawLine(x+40,text_y+28,muted,x+bubble-14,text_y+28,muted,2,0);
             if (m->audio_active && live.audio_progress) {
                 int end = x + 40 + (bubble - 54) * live.audio_progress / 100;
@@ -484,8 +612,8 @@ static void top_screen(void) {
             }
         }
         for (int j = 0; j < count; ++j)
-            label(x + 10, text_y + 17 * j, lines[j], ink, .55f);
-        bottom -= h + 5;
+            label(x + 10, text_y + LINE_H * j, lines[j], ink, .55f);
+        bottom -= h + 4;
     }
     const char *status = live.attachment ? "" : live.status;
     if (live.media_flags & AUDIO_AVAILABLE) {
@@ -501,8 +629,8 @@ static void top_screen(void) {
 }
 
 static void button(int x, int y, int w, const char *s, bool primary) {
-    rounded(x + 1, y + 2, w - 2, KEY_H - 4, 5, primary ? accent : surface);
-    centered(x, y + 11, w, s, primary ? background : ink, .53f);
+    rounded(x + 1, y + 2, w - 2, BUTTON_H - 4, 7, primary ? accent : surface);
+    centered(x, y + 13, w, s, primary ? background : ink, .53f);
 }
 
 static unsigned emoji_page, emoji_start;
@@ -730,6 +858,8 @@ static const char *search_hint(void) {
     return message_search ? tr("Search this chat") : tr("Name or phone number");
 }
 
+enum { RESULT_Y = 41, RESULT_H = 38 };
+
 static void search_screen(void) {
     box(0,0,320,37,header);
     centered(4,8,68,tr("Back"),header_action,.52f);
@@ -739,7 +869,7 @@ static void search_screen(void) {
         button(12,104,296,tr("Name or phone number"),false);
         return;
     }
-    char text[132];
+    char text[LIMIT+1];
     snprintf(text,sizeof text,"%s",message_query);
     fit_text(text,155);
     centered(76,8,164,text,header_ink,.50f);
@@ -747,15 +877,15 @@ static void search_screen(void) {
     if (!live.count) centered(10,104,300,tr("No matching messages"),muted,.55f);
     for (int i=0;i<live.count && i<VIEW_ROWS;i++) {
         const LinkViewChat *hit=&live.chats[i];
-        int y=41+i*51;
-        rounded(9,y,302,47,7,surface);
+        int y=RESULT_Y+i*RESULT_H;
+        rounded(9,y,302,RESULT_H-3,7,surface);
         snprintf(text,sizeof text,"%s%s",hit->name,(hit->group & 4) ? tr("You") : "");
         fit_text(text,228);
-        bounded_label(18,y+3,230,text,accent,.47f);
-        label(259,y+3,hit->stamp,muted,.46f);
+        bounded_label(18,y+1,230,text,accent,.45f);
+        label(259,y+1,hit->stamp,muted,.46f);
         snprintf(text,sizeof text,"%s",hit->preview);
         fit_text(text,276);
-        bounded_label(18,y+23,284,text,ink,.50f);
+        bounded_label(18,y+16,284,text,ink,.50f);
     }
     if (live.active_group & RESULTS_PREV) button(9,194,145,tr("Previous"),false);
     if (live.active_group & RESULTS_NEXT) button(166,194,145,tr("Next"),false);
@@ -763,7 +893,89 @@ static void search_screen(void) {
 
 // The audio shortcut shares the tab strip when a voice message is selected.
 static int filter_width(void) {
-    return live.media_flags & AUDIO_AVAILABLE ? 80 : 106;
+    return live.media_flags & AUDIO_AVAILABLE ? 64 : 80;
+}
+
+static void draw_search_icon(int x, int y, u32 color, u32 fill) {
+    C2D_DrawCircleSolid(x, y, 0, 6, color);
+    C2D_DrawCircleSolid(x, y, 0, 4, fill);
+    C2D_DrawLine(x + 4, y + 4, color, x + 9, y + 9, color, 2.4f, 0);
+}
+
+static void draw_star(int x, int y, u32 color) {
+    static const int8_t p[][2] = {{0,-8},{2,-3},{8,-2},{4,2},{5,8},{0,5},{-5,8},{-4,2},{-8,-2},{-2,-3}};
+    for (int i = 0; i < 10; ++i) {
+        const int8_t *a = p[i], *b = p[(i + 1) % 10];
+        C2D_DrawTriangle(x, y, color, x + a[0], y + a[1], color, x + b[0], y + b[1], color, 0);
+    }
+}
+
+static void key(int x, int y, int w, const char *s, u32 fill, u32 color, float size) {
+    const bool down = pressed.w && pressed.x == x && pressed.y == y;
+    rounded(x + 1, y + 2, w - 2, KEY_H - 4, 6, down ? accent : fill);
+    if (s) centered(x, y + (KEY_H - (int)(30 * size)) / 2, w, s, down ? background : color, size);
+}
+
+// Bottom row of the keyboard: symbols, shift, accents, space, delete, done.
+static const int16_t control_x[] = {0, 42, 84, 126, 226, 272, 320};
+
+static void keyboard_controls(void) {
+    const int y = KEYBOARD_Y + 3 * KEY_H;
+    const u32 special = light_theme ? tint : selected_row;
+    const bool shifted = shift && keyboard_page != SYMBOLS;
+    #define CONTROL(n) control_x[n], y, control_x[(n) + 1] - control_x[n]
+    key(CONTROL(0), keyboard_page == SYMBOLS ? "ABC" : "123", special, ink, .52f);
+    key(CONTROL(1), NULL, shifted ? accent : special, ink, .5f);
+    key(CONTROL(2), keyboard_page == ACCENTS ? "ABC" : "áé", keyboard_page == ACCENTS ? accent : special,
+        keyboard_page == ACCENTS ? background : ink, .56f);
+    key(CONTROL(3), tr("Space"), surface, muted, .5f);
+    key(CONTROL(4), NULL, special, ink, .5f);
+    key(CONTROL(5), tr("Done"), special, ink, .52f);
+    #undef CONTROL
+    const int cy = y + KEY_H / 2;
+    const u32 arrow = shifted ? background : ink;
+    int cx = (control_x[1] + control_x[2]) / 2;
+    C2D_DrawTriangle(cx - 9, cy, arrow, cx, cy - 9, arrow, cx + 9, cy, arrow, 0);
+    box(cx - 4, cy, 8, 8, arrow);
+    cx = (control_x[4] + control_x[5]) / 2;
+    C2D_DrawTriangle(cx - 13, cy, ink, cx - 5, cy - 8, ink, cx - 5, cy + 8, ink, 0);
+    box(cx - 5, cy - 8, 17, 16, ink);
+    C2D_DrawLine(cx - 1, cy - 4, special, cx + 7, cy + 4, special, 2, 0);
+    C2D_DrawLine(cx + 7, cy - 4, special, cx - 1, cy + 4, special, 2, 0);
+}
+
+static void keyboard_screen(void) {
+    const char *text = search_editing ? search_input : active_chat.draft;
+    rounded(4, 3, 238, 42, 9, surface);
+    if (!*text) {
+        bounded_label(13, 15, 220, search_editing ? search_hint() : tr("Message"), muted, .5f);
+        box(12, 16, 1, 15, accent);
+    } else {
+        // Show the end of the draft, where the next letter goes.
+        char lines[2][VIEW_DRAFT];
+        unsigned count = 0;
+        for (const char *rest = text; *rest; ++count)
+            rest = wrap_line(lines[count % 2], rest, 219);
+        if (count == 1) {
+            label(12, 15, lines[0], ink, .5f);
+            box(13 + (int)width(lines[0]), 16, 1, 15, accent);
+        } else {
+            label(12, 6, lines[count % 2], ink, .5f);
+            const char *last = lines[(count + 1) % 2];
+            label(12, 23, last, ink, .5f);
+            box(13 + (int)width(last), 24, 1, 15, accent);
+        }
+    }
+    rounded(246, 3, 70, 42, 12, accent);
+    centered(246, 15, 70, search_editing ? tr("Find") : tr("Send"), background, .56f);
+    for (int row = 0; row < 3; ++row) {
+        const char *const *keys = keyboard_row(keyboard_page, shift, row);
+        const int left = keyboard_left(keys);
+        // Keep the accent marks distinct on the 320-pixel display.
+        for (int column = 0; column < KEY_COLUMNS && keys[column]; ++column)
+            key(left + column * 32, KEYBOARD_Y + row * KEY_H, 32, keys[column], surface, ink, .84f);
+    }
+    keyboard_controls();
 }
 
 static void lower_screen(void) {
@@ -807,9 +1019,9 @@ static void lower_screen(void) {
                 centered(190, 163, 120, tr("Cancel"), ink, .54f);
             }
         }
-        char version[150];
-        snprintf(version, sizeof version, "%s %s", tr("Version"), live.version);
-        bounded_label(12, 194, 205, version, ink, .50f);
+        char version[290];
+        snprintf(version, sizeof version, "%s %s  -  %s", tr("Version"), live.version, tr("Made By Kayk Caputo"));
+        bounded_label(12, 194, live.can_update ? 205 : 296, version, ink, .50f);
         bounded_label(12, 215, live.can_update ? 205 : 296, tr(live.update_status), muted, .47f);
         if (live.can_update) {
             rounded(222, 195, 88, 40, 10, tint);
@@ -817,151 +1029,123 @@ static void lower_screen(void) {
         }
         return;
     }
-    int bar = editing ? 0 : BAR_Y;
-    rounded(5, bar+4, editing?231:260,40,17,surface);
-    if(!editing && live.active_name[0]) {
-        float gy=bar+24;
+    if (editing) {
+        keyboard_screen();
+        return;
+    }
+    // Header
+    box(0, 0, 320, ROW_Y - 1, header);
+    label(9, 2, "Whats3DS", header_action, .74f);
+    if (live.messages) draw_star(196, 16, header_ink);
+    rounded(217, 4, 62, 23, 11, light_theme ? C2D_Color32(0,108,89,255) : background);
+    draw_search_icon(245, 14, header_ink, light_theme ? C2D_Color32(0,108,89,255) : background);
+    for (int i = 0; i < 3; ++i) box(299, 8 + 7 * i, 3, 3, header_ink);
+    if (search_query[0]) {
+        char query[LIMIT + 1];
+        snprintf(query, sizeof query, "%s", search_query);
+        ellipsize(query, sizeof query, 216);
+        label(12, TABS_Y + 3, query, header_ink, .50f);
+        rounded(250, TABS_Y + 1, 65, 21, 8, tint);
+        centered(250, TABS_Y + 4, 65, tr("Clear"), light_theme ? accent : ink, .47f);
+    } else {
+        const char *tabs[FILTER_COUNT] = {tr("All"), tr("Unread"), tr("Groups"), tr("Archived")};
+        const int w = filter_width();
+        for (int i = 0; i < FILTER_COUNT; ++i) {
+            const bool active = i == live.filter;
+            centered(i * w, TABS_Y + 3, w, tabs[i], active ? header_action : tab_inactive, .48f);
+            if (active) box(i * w + 6, ROW_Y - 4, w - 12, 3, header_action);
+        }
+        if (live.media_flags & AUDIO_AVAILABLE) {
+            const char *action = (live.media_flags & AUDIO_LOADING) ? tr("Loading") :
+                (live.media_flags & AUDIO_PLAYING) ? tr("Pause") : tr("Play");
+            rounded(258, TABS_Y + 1, 60, 20, 9, tint);
+            centered(258, TABS_Y + 4, 60, action, light_theme ? accent : ink, .46f);
+        }
+    }
+    // Conversations
+    if (light_theme) box(0, ROW_Y, 320, BAR_Y - ROW_Y, surface);
+    if (!live.count) {
+        const char *empty = search_query[0] ? tr("No matching contacts") :
+            live.filter == FILTER_UNREAD ? tr("No unread chats") :
+            live.filter == FILTER_GROUPS ? tr("No group chats") :
+            live.filter == FILTER_ARCHIVED ? tr("No archived chats") : tr("No conversations");
+        centered(10, ROW_Y + 58, 300, empty, muted, .55f);
+    }
+    for (int id = 0; id < live.count; ++id) {
+        const LinkViewChat *c = &live.chats[id];
+        const int y = ROW_Y + id * ROW_H;
+        if (id == live.selected) {
+            box(0, y, 320, ROW_H, selected_row);
+            box(0, y, 3, ROW_H, accent);
+        }
+        avatar(id, 23, y + 18);
+        char name[121];
+        snprintf(name, sizeof name, "%s", c->name);
+        ellipsize(name, sizeof name, 212 / 1.16f);
+        label(44, y + 1, name, ink, .58f);
+        label(312 - (int)(width(c->stamp) * .88f), y + 3, c->stamp, c->unread ? accent : muted, .44f);
+        int right = 312;
+        if (c->unread) {
+            char badge[4];
+            if (c->unread >= 100) memcpy(badge, "99+", sizeof badge);
+            else snprintf(badge, sizeof badge, "%u", (unsigned)c->unread);
+            const int span = (int)(width(badge) * .88f), w = span + 10 < 17 ? 17 : span + 10;
+            right -= w;
+            rounded(right, y + 17, w, 16, 8, accent);
+            label(right + (w - span) / 2, y + 18, badge, background, .44f);
+            right -= 4;
+        }
+        if (c->group & 2) {
+            right -= 11;
+            box(right, y + 19, 9, 2, muted);
+            box(right + 2, y + 21, 5, 5, muted);
+            box(right, y + 26, 9, 2, muted);
+            box(right + 4, y + 28, 1, 4, muted);
+            right -= 4;
+        }
+        char preview[2 * VIEW_DRAFT + 1];
+        const char *text = media_text(c->preview, preview, sizeof preview);
+        if (text != preview) snprintf(preview, sizeof preview, "%s", text);
+        ellipsize(preview, sizeof preview, (right - 46) / .94f);
+        label(44, y + 18, preview, muted, .47f);
+        if (id != live.selected) box(44, y + ROW_H - 1, 268, 1, divider);
+    }
+    // Message bar
+    box(0, BAR_Y, 320, 240 - BAR_Y, light_theme ? background : header);
+    rounded(4, BAR_Y + 4, 266, 33, 16, light_theme ? surface : background);
+    const u32 field = light_theme ? surface : background;
+    const float gy = BAR_Y + 20;
+    if (live.active_name[0]) {
         C2D_DrawCircleSolid(21,gy,0,9,muted);
-        C2D_DrawCircleSolid(21,gy,0,7,surface);
-        C2D_DrawCircleSolid(18,gy-2,0,1,ink);
-        C2D_DrawCircleSolid(24,gy-2,0,1,ink);
-        C2D_DrawLine(18,gy+3,ink,24,gy+3,ink,1,0);
-        label(205,bar+12,tr("SD"),muted,.50f);
-        rounded(237,bar+17,19,14,2,muted);
-        box(242,bar+14,8,4,muted);
-        C2D_DrawCircleSolid(247,gy,0,4,surface);
+        C2D_DrawCircleSolid(21,gy,0,7,field);
+        C2D_DrawCircleSolid(18,gy-2,0,1,muted);
+        C2D_DrawCircleSolid(24,gy-2,0,1,muted);
+        C2D_DrawLine(18,gy+3,muted,24,gy+3,muted,1.4f,0);
+        label(207,BAR_Y+12,tr("SD"),muted,.50f);
+        rounded(239,BAR_Y+14,20,14,3,muted);
+        box(245,BAR_Y+11,8,4,muted);
+        C2D_DrawCircleSolid(249,gy+1,0,4,field);
     }
     const char *shown = active_chat.draft;
-    const char *placeholder = tr("Message");
-    if (search_editing) { shown = search_input; placeholder = search_hint(); }
-    // Keep the insertion point visible as the line fills.
-    while (width(shown) > (editing ? 222 : 157)) {
+    // Keep the end of a long draft visible.
+    while (width(shown) > 157) {
         size_t length;
         emoji_token(shown, &length);
         shown += length;
     }
-    bounded_label(editing?12:39, bar + 13, editing?222:157, *shown ? shown : placeholder,
-                  *shown ? ink : muted, .5f);
-    if (!editing) {
-        box(0, 0, 320, light_theme ? ROW_Y : 31, header);
-        if (light_theme) box(0, ROW_Y, 320, BAR_Y-ROW_Y, surface);
-        label(10, 1, "Whats3DS", header_action, .8f);
-        if (live.messages) {
-            if (!light_theme) rounded(122, 3, 58, 25, 11, tint);
-            C2D_DrawLine(130, 15, header_ink, 141, 15, header_ink, 1.5f, 0);
-            C2D_DrawLine(130, 15, header_ink, 135, 10, header_ink, 1.5f, 0);
-            C2D_DrawLine(130, 15, header_ink, 135, 20, header_ink, 1.5f, 0);
-            centered(143, light_theme ? 8 : 5, 37, tr("Star"), header_ink, .46f);
-        }
-        if (!light_theme) rounded(190, 3, 89, 25, 11, background);
-        centered(190, light_theme ? 7 : 5, 89, tr("Search"), header_ink, .50f);
-        for (int i = 0; i < 3; ++i)
-            C2D_DrawCircleSolid(300, 8+7*i, 0, 1.6f, header_ink);
-        if (search_query[0]) {
-            char query[121];
-            snprintf(query, sizeof query, "%s", search_query);
-            fit_text(query, 216);
-            rounded(7, 36, 306, 23, 10, tint);
-            label(15, 37, query, ink, .50f);
-            centered(246, 37, 67, tr("Clear"), ink, .47f);
-        } else {
-            const char *tabs[] = {tr("All"), tr("Unread"), tr("Groups")};
-            for (int i = 0; i < 3; ++i) {
-                if (light_theme) {
-                    int w = filter_width();
-                    bool active = i == live.filter;
-                    centered(i*w, 38, w, tabs[i], active ? header_ink : tab_inactive, .51f);
-                    if (active) box(i*w, ROW_Y-3, w, 3, header_ink);
-                } else {
-                    int x = 7 + 76 * i;
-                    rounded(x, 36, 69, 23, 11, i == live.filter ? tint : surface);
-                    centered(x, 39, 69, tabs[i], ink, .5f);
-                }
-            }
-            if (live.media_flags & AUDIO_AVAILABLE) {
-                const char *action = (live.media_flags & AUDIO_LOADING) ? tr("Loading") :
-                    (live.media_flags & AUDIO_PLAYING) ? tr("Pause") : tr("Play");
-                rounded(239,36,73,23,11,tint);
-                centered(239,39,73,action,ink,.46f);
-            }
-        }
-        C2D_DrawCircleSolid(292,bar+24,0,18,action_fill);
-        if(active_chat.draft[strspn(active_chat.draft," ")]) {
-            C2D_DrawTriangle(284,bar+16,header_ink,302,bar+24,header_ink,284,bar+32,header_ink,0);
-            C2D_DrawTriangle(283,bar+22,action_fill,293,bar+24,action_fill,283,bar+26,action_fill,0);
-        } else {
-            rounded(288,bar+13,8,14,3,header_ink);
-            C2D_DrawLine(285,bar+22,header_ink,285,bar+28,header_ink,1.6f,0);
-            C2D_DrawLine(299,bar+22,header_ink,299,bar+28,header_ink,1.6f,0);
-            C2D_DrawLine(285,bar+28,header_ink,299,bar+28,header_ink,1.6f,0);
-            C2D_DrawLine(292,bar+28,header_ink,292,bar+34,header_ink,1.6f,0);
-        }
-        if (!live.count) {
-            const char *empty = search_query[0] ? tr("No matching contacts") :
-                live.filter == 1 ? tr("No unread chats") :
-                live.filter == 2 ? tr("No group chats") : tr("No conversations");
-            label(12, ROW_Y + 10, empty, muted, .55f);
-        }
-        for (int id = 0; id < live.count; ++id) {
-            const LinkViewChat *c = &live.chats[id];
-            int y = ROW_Y + id * ROW_H;
-            if (id == live.selected) {
-                box(0, y, 320, ROW_H, selected_row);
-                box(0, y, 3, ROW_H, accent);
-            }
-            avatar(id, 23, y + 21);
-            char name[121]; snprintf(name,sizeof name,"%s",c->name);
-            fit_text(name,220/1.22f);
-            label(48, y + 1, name, ink, .61f);
-            if (c->group & 2) {
-                box(271, y + 22, 9, 2, muted);
-                box(273, y + 24, 5, 4, muted);
-                box(271, y + 28, 9, 2, muted);
-                box(275, y + 30, 1, 4, muted);
-            }
-            label(304 - (int)(width(c->stamp) * .88f), y + 3, c->stamp,
-                  c->unread ? accent : muted, .44f);
-            char preview[2 * LIMIT + 1];
-            const char *text = media_text(c->preview, preview, sizeof preview);
-            if (text != preview) snprintf(preview, sizeof preview, "%s", text);
-            fit_text(preview,217);
-            label(48, y + 21, preview, muted, .47f);
-            if (c->unread) {
-                char badge[4];
-                if (c->unread >= 100) {
-                    memcpy(badge, "99+", sizeof badge);
-                    rounded(282, y + 23, 26, 18, 8, accent);
-                } else {
-                    C2D_DrawCircleSolid(295, y + 32, 0, 9, accent);
-                    snprintf(badge, sizeof badge, "%u", (unsigned)c->unread);
-                }
-                label(295 - (int)(width(badge) * .45f), y + 24, badge, background, .45f);
-            }
-            box(48, y + ROW_H - 1, 262, 1, light_theme ? C2D_Color32(228,232,233,255) : surface);
-        }
-        return;
+    bounded_label(38, BAR_Y + 12, 157, *shown ? shown : tr("Message"), *shown ? ink : muted, .5f);
+    C2D_DrawCircleSolid(295,gy,0,17,action_fill);
+    const u32 icon = light_theme ? surface : ink;
+    if (active_chat.draft[strspn(active_chat.draft," ")]) {
+        C2D_DrawTriangle(288,gy-8,icon,305,gy,icon,288,gy+8,icon,0);
+        C2D_DrawTriangle(287,gy-2,action_fill,296,gy,action_fill,287,gy+2,action_fill,0);
+    } else {
+        rounded(291,BAR_Y+9,8,14,4,icon);
+        C2D_DrawLine(288,gy-2,icon,288,gy+4,icon,1.6f,0);
+        C2D_DrawLine(302,gy-2,icon,302,gy+4,icon,1.6f,0);
+        C2D_DrawLine(288,gy+4,icon,302,gy+4,icon,1.6f,0);
+        C2D_DrawLine(295,gy+4,icon,295,gy+10,icon,1.6f,0);
     }
-    rounded(242, 5, 72, 38, 16, accent);
-    centered(242, 12, 72,
-          search_editing ? tr("Find") :
-          tr("Send"), background, .58f);
-    for (int r = 0; r < 3; ++r) {
-        const char *const *keys = keyboard_row(keyboard_page, shift, r);
-        int left = keyboard_left(keys);
-        for (int c = 0; c < KEY_COLUMNS && keys[c]; ++c) {
-            int x = left + c * 32, y = KEYBOARD_Y + r * KEY_H;
-            rounded(x + 1, y + 2, 30, KEY_H - 4, 5, surface);
-            // Keep the accent marks distinct on the 320-pixel display.
-            centered(x, y + 7, 32, keys[c], ink, .84f);
-        }
-    }
-    int y = KEYBOARD_Y + 3 * KEY_H;
-    button(0, y, 46, keyboard_page == SYMBOLS ? "ABC" : "123", false);
-    button(46, y, 49, tr("Shift"), shift && keyboard_page != SYMBOLS);
-    button(95, y, 45, keyboard_page == ACCENTS ? "ABC" : "Áé", keyboard_page == ACCENTS);
-    button(140, y, 71, tr("Space"), false);
-    button(211, y, 53, tr("Del"), false);
-    button(264, y, 56, tr("Done"), true);
 }
 
 static char *input_text(void) {
@@ -971,8 +1155,8 @@ static char *input_text(void) {
 
 static void append(const char *key) {
     if (keyboard_append(input_text(), key)) {
-        shift = false;
         if (keyboard_page == ACCENTS) keyboard_page = LETTERS;
+        shift = keyboard_page == LETTERS && !search_editing && keyboard_sentence_start(input_text());
     }
 }
 
@@ -991,7 +1175,7 @@ static void post(void) {
 
 static void open_keyboard(void) {
     editing = true;
-    shift = false;
+    shift = !search_editing && keyboard_sentence_start(active_chat.draft);
     keyboard_page = LETTERS;
 }
 
@@ -1036,7 +1220,8 @@ static SwkbdCallbackResult check_input_size(void *user, const char **message,
 
 uint32_t link_ui_run_system_keyboard(void) {
     SwkbdState keyboard;
-    char result[4 * LIMIT + 1] = {0};
+    static char result[4 * LIMIT + 1];
+    result[0] = 0;
     swkbdInit(&keyboard, SWKBD_TYPE_NORMAL, 2, LIMIT);
     swkbdSetValidation(&keyboard, SWKBD_ANYTHING, SWKBD_FILTER_CALLBACK, 0);
     swkbdSetFilterCallback(&keyboard, check_input_size, NULL);
@@ -1057,43 +1242,73 @@ uint32_t link_ui_run_system_keyboard(void) {
     return finish_keyboard();
 }
 
+static void press_key(int x, int y, int w) {
+    pressed.x = x; pressed.y = y; pressed.w = w; pressed.h = KEY_H;
+}
+
 static void tap(int x, int y) {
-    if (y < 46 && x >= 242) {
+    if (y < 46 && x >= 246) {
         post();
         return;
     }
-    if (y < KEYBOARD_Y || y >= KEYBOARD_Y + 4 * KEY_H)
-        return;
-    int row = (y - KEYBOARD_Y) / KEY_H;
+    if (y < KEYBOARD_Y) return;
+    const int row = (y - KEYBOARD_Y) / KEY_H;
     if (row < 3) {
         const char *const *keys = keyboard_row(keyboard_page, shift, row);
-        int left = keyboard_left(keys);
-        if (x >= left && x < 320 - left)
+        const int left = keyboard_left(keys);
+        if (x >= left && x < 320 - left) {
+            press_key(left + (x - left) / 32 * 32, KEYBOARD_Y + row * KEY_H, 32);
             append(keys[(x - left) / 32]);
-    } else if (x < 46) {
+        }
+        return;
+    }
+    int control = 0;
+    while (control < 5 && x >= control_x[control + 1]) ++control;
+    press_key(control_x[control], KEYBOARD_Y + 3 * KEY_H, control_x[control + 1] - control_x[control]);
+    switch (control) {
+    case 0:
         keyboard_page = keyboard_page == SYMBOLS ? LETTERS : SYMBOLS;
         shift = false;
-    } else if (x < 95) {
+        break;
+    case 1:
         if (keyboard_page == SYMBOLS) keyboard_page = LETTERS;
         shift = !shift;
-    } else if (x < 140) {
+        break;
+    case 2:
         keyboard_page = keyboard_page == ACCENTS ? LETTERS : ACCENTS;
-    } else if (x < 211)
+        break;
+    case 3:
         append(" ");
-    else if (x < 264) {
+        break;
+    case 4:
         emoji_backspace(input_text());
-    } else {
-        if (search_editing) search_submit=true;
+        break;
+    default:
+        if (search_editing) search_submit = true;
         editing = false;
     }
 }
+
+// The pen left the screen: put the highlighted key back.
+bool link_ui_release(void) {
+    if (!pressed.w) return false;
+    pressed.w = 0;
+    bottom_dirty = true;
+    return true;
+}
+
+bool link_ui_deleting(int x, int y) {
+    return editing && y >= KEYBOARD_Y + 3 * KEY_H && x >= control_x[4] && x < control_x[5];
+}
+
+void link_ui_invalidate(void) { top_dirty = bottom_dirty = true; }
 
 bool link_ui_prepare(void) {
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) {
         link_diagnostic("Graphics: C3D initialization failed; linear free=%zu\n", linearSpaceFree());
         return false;
     }
-    if (!C2D_Init(1024)) {
+    if (!C2D_Init(1536)) {
         link_diagnostic("Graphics: C2D initialization failed; linear free=%zu\n", linearSpaceFree());
         C3D_Fini();
         return false;
@@ -1101,15 +1316,17 @@ bool link_ui_prepare(void) {
     C2D_Prepare();
     live_top=C2D_CreateScreenTarget(GFX_TOP,GFX_LEFT);
     live_bottom=C2D_CreateScreenTarget(GFX_BOTTOM,GFX_LEFT);
-    textbuf=C2D_TextBufNew(2048);
-    measurebuf=C2D_TextBufNew(256);
-    if (!live_top || !live_bottom || !textbuf || !measurebuf) {
-        link_diagnostic("Graphics: allocation failed: targets=%d/%d, text=%d/%d\n",
-                        live_top != NULL, live_bottom != NULL, textbuf != NULL, measurebuf != NULL);
+    textbuf=C2D_TextBufNew(TEXT_GLYPHS);
+    if (!live_top || !live_bottom || !textbuf) {
+        link_diagnostic("Graphics: allocation failed: targets=%d/%d, text=%d\n",
+                        live_top != NULL, live_bottom != NULL, textbuf != NULL);
         if (textbuf) C2D_TextBufDelete(textbuf);
-        if (measurebuf) C2D_TextBufDelete(measurebuf);
         C2D_Fini(); C3D_Fini(); return false;
     }
+    prepare_corners();
+    forget_text();
+    link_ui_invalidate();
+    pressed.w=0;
     apply_theme(load_light_theme());
     ui_open=true; editing=false; live_post=false;
     text_page=0; text_more=false;
@@ -1146,15 +1363,18 @@ void link_ui_close(void) {
     free(viewer_pixels); viewer_pixels=NULL; viewer_update=viewer_failed=false;
     for (int i=0;i<VIEW_ROWS+1;i++) if (avatar_ready[i]) C3D_TexDelete(&avatar_tex[i]);
     for (int i=0;i<VIEW_PREVIEW_SLOTS;i++) if(media_ready[i]) C3D_TexDelete(&media_tex[i]);
-    C2D_TextBufDelete(measurebuf); C2D_TextBufDelete(textbuf);
+    C2D_TextBufDelete(textbuf);
     C2D_Fini(); C3D_Fini(); ui_open=false;
 }
-bool link_ui_scrollable(int y) { return !search_menu && !(live.active_group & RESULTS_OPEN) && !live.attachment && !(live.active_group & 4) && !settings_open && !editing && y>=ROW_Y && y<BAR_Y; }
+bool link_ui_list_open(void) {
+    return !search_menu && !(live.active_group & (RESULTS_OPEN | 4)) && !live.attachment && !settings_open && !editing;
+}
+bool link_ui_scrollable(int y) { return link_ui_list_open() && y>=ROW_Y && y<BAR_Y; }
 bool link_ui_audio_shortcut(void) {
     return !search_menu && !(live.active_group & RESULTS_OPEN) && !live.attachment && !(live.active_group & 6) && !settings_open && !editing &&
            (live.media_flags & AUDIO_AVAILABLE);
 }
-uint32_t link_ui_input(uint32_t keys,int x,int y) {
+static uint32_t handle_input(uint32_t keys,int x,int y) {
     if (keys & KEY_START) return 32;
     if (!editing && (search_menu || (live.active_group & RESULTS_OPEN))) {
         bool touch=keys & KEY_TOUCH;
@@ -1171,8 +1391,8 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
         if (touch && y<37 && x>=240) return start_search(true);
         if ((live.active_group & RESULTS_PREV) && ((keys & KEY_L) || (touch && y>=194 && x<155))) return SEARCH_PREV;
         if ((live.active_group & RESULTS_NEXT) && ((keys & KEY_R) || (touch && y>=194 && x>=166))) return SEARCH_NEXT;
-        if (touch && x>=9 && x<311 && y>=41 && (y-41)%51<47 && (y-41)/51<live.count)
-            return SEARCH_HIT+(y-41)/51;
+        if (touch && x>=9 && x<311 && y>=RESULT_Y && (y-RESULT_Y)/RESULT_H<live.count)
+            return SEARCH_HIT+(y-RESULT_Y)/RESULT_H;
         return 0;
     }
     if (live.attachment) return attachment_input(keys,x,y);
@@ -1239,28 +1459,29 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
     if (editing) {
         live_post=search_submit=false;
         if (keys & KEY_B) editing=false;
+        else if (keys & KEY_X) emoji_backspace(input_text());
         else if (keys & KEY_TOUCH) tap(x,y);
         else if (keys & KEY_A) post();
         if (!editing) return finish_keyboard();
         return keys ? 2048 : 0;
     }
-    if ((keys & KEY_TOUCH) && y<32 && x>=282) {
+    if ((keys & KEY_TOUCH) && y<TABS_Y && x>=282) {
         settings_open=true;
         return 2048;
     }
-    if ((keys & KEY_TOUCH) && y<32 && x>=190) {
+    if ((keys & KEY_TOUCH) && y<TABS_Y && x>=214) {
         if (!live.active_name[0]) return start_search(false);
         message_query[0]=0;
         search_menu=true;
         return 2048;
     }
-    if ((keys & KEY_TOUCH) && y < 31 && x >= 122 && x < 180 && live.messages)
+    if ((keys & KEY_TOUCH) && y < TABS_Y && x >= 178 && x < 214 && live.messages)
         return 0x8000000;
-    if ((keys & KEY_TOUCH) && search_query[0] && y>=36 && y<59 && x>=246) {
+    if ((keys & KEY_TOUCH) && search_query[0] && y>=TABS_Y && y<ROW_Y && x>=246) {
         search_query[0]=composed[0]=0;
         return 0x4000;
     }
-    if (live.active_name[0] && (keys & KEY_TOUCH) && y>=195) {
+    if (live.active_name[0] && (keys & KEY_TOUCH) && y>=BAR_Y) {
         if (x<37) {
             size_t length=0;
             const int smiles=emoji_match("\xf0\x9f\x98\x80",&length);
@@ -1276,19 +1497,14 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
             return 16;
         }
     }
-    if (live.active_name[0] && ((keys & KEY_A) || ((keys & KEY_TOUCH) && y>=195))) {
+    if (live.active_name[0] && ((keys & KEY_A) || ((keys & KEY_TOUCH) && y>=BAR_Y))) {
         open_keyboard(); return 512;
     }
     if (keys & KEY_TOUCH) {
-        if (y>=65 && y<194) return 0x10000 | ((y-65)/43);
-        if (light_theme && !search_query[0] && y>=32 && y<ROW_Y) {
-            if (x>=240 && (live.media_flags & AUDIO_AVAILABLE)) return 0x2000000;
-            int index = x / filter_width();
-            return 0x20000 | (index < 3 ? index : 2);
-        }
-        if (!search_query[0] && y>=36 && y<59) {
-            if (x>=239 && (live.media_flags & AUDIO_AVAILABLE)) return 0x2000000;
-            if (x>=7 && x<235) return 0x20000 | ((x-7)/76);
+        if (y>=ROW_Y && y<BAR_Y) return 0x10000 | ((y-ROW_Y)/ROW_H);
+        if (!search_query[0] && y>=TABS_Y && y<ROW_Y) {
+            if (x>=4*filter_width()) return 0x2000000;
+            return 0x20000 | (x / filter_width());
         }
     }
     if (live.messages && (keys & KEY_UP)) {
@@ -1308,6 +1524,15 @@ uint32_t link_ui_input(uint32_t keys,int x,int y) {
     return ((keys&KEY_UP)?1:0)|((keys&KEY_DOWN)?2:0)|((keys&KEY_LEFT)?4:0)|
            ((keys&KEY_RIGHT)?8:0)|((keys&KEY_X)?256:0);
 }
+uint32_t link_ui_input(uint32_t keys,int x,int y) {
+    const bool was_light=light_theme;
+    const unsigned was_page=text_page;
+    const char *was_language=language_name();
+    const uint32_t action=handle_input(keys,x,y);
+    if (action) bottom_dirty=true;
+    if (light_theme!=was_light || text_page!=was_page || language_name()!=was_language) top_dirty=true;
+    return action;
+}
 size_t link_ui_draft(char *out,size_t size) {
     size_t n=strlen(composed);
     if (n>=size) n=size-1;
@@ -1320,12 +1545,26 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
         text_page = (view->text_flags & TEXT_FROM_END) ? UINT32_MAX : 0;
         text_more = false;
     }
+    // Find out which screen this snapshot changes.
+    if (memcmp(live.history,view->history,sizeof live.history) || strcmp(live.status,view->status) ||
+        strcmp(live.active_name,view->active_name) || live.active_group!=view->active_group ||
+        live.messages!=view->messages || live.online!=view->online || live.attachment!=view->attachment ||
+        live.media_flags!=view->media_flags || live.audio_progress!=view->audio_progress ||
+        live.text_flags!=view->text_flags || memcmp(live.text_cursor,view->text_cursor,sizeof live.text_cursor))
+        top_dirty=true;
+    // The chat list doesn't show the status line or the messages.
+    if (live.attachment || view->attachment || settings_open || ((live.active_group | view->active_group) & 4) ||
+        memcmp(live.chats,view->chats,sizeof live.chats) || strcmp(live.draft,view->draft) ||
+        strcmp(live.active_name,view->active_name) || live.active_group!=view->active_group ||
+        live.count!=view->count || live.selected!=view->selected || live.filter!=view->filter ||
+        live.messages!=view->messages || live.media_flags!=view->media_flags)
+        bottom_dirty=true;
     memcpy(&live,view,sizeof live);
-    if (live.count>VIEW_ROWS || live.messages>VIEW_MESSAGES || live.filter>2 ||
+    if (live.count>VIEW_ROWS || live.messages>VIEW_MESSAGES || live.filter>=FILTER_COUNT ||
         (live.selected!=255 && live.selected>=live.count)) return;
     // Never let malformed guest strings escape their fixed field.
     live.version[sizeof live.version-1]=live.update_status[sizeof live.update_status-1]=0;
-    live.status[120]=live.draft[120]=0;
+    live.status[120]=live.draft[VIEW_DRAFT-1]=0;
     if (unlinking && !strncmp(live.status, "Could not unlink", 16))
         unlinking=false;
     live.active_name[120]=0;
@@ -1350,11 +1589,12 @@ void link_ui_draw(const LinkView *view,const uint8_t *photo) {
             chat->history[i].audio_active=(live.history[i].mine & 128) != 0;
         }
     }
-    if (photo) memcpy(pending_photos,photo,sizeof pending_photos);
-    else memset(pending_photos,0,sizeof pending_photos);
-    photos_pending=true;
+    if (photo) {
+        memcpy(pending_photos,photo,sizeof pending_photos);
+        photos_pending=true;
+    }
 }
-void link_ui_busy(bool busy) { live_busy=busy; }
+void link_ui_busy(bool busy) { live_busy=busy; top_dirty=true; }
 bool link_ui_editing(void) { return editing; }
 // Called only after FrameBegin has acquired the previous GPU queue. No
 // waiting for VBlank or an in-flight transfer on the HID thread.
@@ -1369,6 +1609,8 @@ static void link_ui_upload(void) {
             upload_pixels(&avatar_tex[i],next+1,40,true,false);
         }
         memcpy(old,next,VIEW_AVATAR_STRIDE);
+        if (i==VIEW_ROWS) top_dirty=true;
+        else bottom_dirty=true;
     }
     for (int i=0;i<VIEW_PREVIEW_SLOTS;i++) {
         uint8_t *old=live_media+i*VIEW_MEDIA_STRIDE;
@@ -1383,6 +1625,8 @@ static void link_ui_upload(void) {
             }
         }
         memcpy(old,next,VIEW_MEDIA_STRIDE);
+        if (i<VIEW_MEDIA_SLOTS) top_dirty=true;
+        if (i>=VIEW_MEDIA_SLOTS || live.attachment) bottom_dirty=true;
     }
     photos_pending=false;
 }
@@ -1450,6 +1694,7 @@ static void upload_viewer_image(const uint16_t *pixels, uint32_t source_width, u
 }
 
 static void upload_viewer(void) {
+    if (camera_pixels || viewer_update) link_ui_invalidate();
     if (camera_pixels && live.attachment == ATTACH_CAMERA) {
         upload_viewer_image(camera_pixels, camera_width, camera_height);
         // A camera frame supersedes a queued clear when both arrive together.
@@ -1470,9 +1715,14 @@ bool link_ui_redraw(void) {
     emoji_begin_frame();
     link_ui_upload();
     upload_viewer();
-    C2D_TextBufClear(textbuf);
-    C2D_TargetClear(live_top,background); C2D_SceneBegin(live_top); top_screen();
-    C2D_TargetClear(live_bottom,background); C2D_SceneBegin(live_bottom); lower_screen();
+    // A target that isn't drawn keeps showing its last frame.
+    if (top_dirty) {
+        C2D_TargetClear(live_top,background); C2D_SceneBegin(live_top); top_screen();
+    }
+    if (bottom_dirty) {
+        C2D_TargetClear(live_bottom,background); C2D_SceneBegin(live_bottom); lower_screen();
+    }
+    top_dirty=bottom_dirty=false;
     emoji_end_frame();
     C3D_FrameEnd(0);
     return true;

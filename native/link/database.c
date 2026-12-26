@@ -37,6 +37,85 @@ static void discard_inbox_writes(void *ctx) {
 
 static sqlite3_stmt *statements[16];
 
+// Parsing the inbox queries costs more than running them on the original CPU.
+// Keep finished statements around and hand them back for the same SQL.
+enum { IDLE_STATEMENTS = 12, IDLE_STATEMENT_BYTES = 256 << 10 };
+static struct {
+    sqlite3_stmt *stmt;
+    int bytes;
+    U32 used;
+} idle[IDLE_STATEMENTS];
+static U32 idle_clock;
+static int idle_bytes;
+
+static void drop_idle(unsigned n) {
+    sqlite3_finalize(idle[n].stmt);
+    idle_bytes -= idle[n].bytes;
+    idle[n].stmt = NULL;
+    idle[n].bytes = 0;
+}
+
+static bool flush_idle(void) {
+    bool dropped = false;
+    for (unsigned n = 0; n < IDLE_STATEMENTS; ++n) {
+        if (!idle[n].stmt) continue;
+        drop_idle(n);
+        dropped = true;
+    }
+    return dropped;
+}
+
+static sqlite3_stmt *take_idle(const char *q, U32 size) {
+    for (unsigned n = 0; n < IDLE_STATEMENTS; ++n) {
+        if (!idle[n].stmt) continue;
+        const char *sql = sqlite3_sql(idle[n].stmt);
+        if (strncmp(sql, q, size) || sql[size]) continue;
+        sqlite3_stmt *stmt = idle[n].stmt;
+        idle_bytes -= idle[n].bytes;
+        idle[n].stmt = NULL;
+        idle[n].bytes = 0;
+        return stmt;
+    }
+    return NULL;
+}
+
+// Schema changes and pragmas run once. Only keep the statements that repeat.
+static bool repeats(const char *sql) {
+    static const char *const verbs[] = {"SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "BEGIN", "COMMIT"};
+    while (*sql == ' ' || *sql == '\n' || *sql == '\t') ++sql;
+    for (unsigned n = 0; n < sizeof verbs / sizeof *verbs; ++n)
+        if (!sqlite3_strnicmp(sql, verbs[n], strlen(verbs[n]))) return true;
+    return false;
+}
+
+static int retire(sqlite3_stmt *stmt) {
+    const int rc = sqlite3_reset(stmt);
+    const char *sql = sqlite3_sql(stmt);
+    const int bytes = sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 0);
+    if (rc != SQLITE_OK || !sql || !repeats(sql) || bytes > IDLE_STATEMENT_BYTES / 2) {
+        sqlite3_finalize(stmt);
+        return rc;
+    }
+    sqlite3_clear_bindings(stmt);
+    for (;;) {
+        unsigned slot = IDLE_STATEMENTS, oldest = IDLE_STATEMENTS;
+        for (unsigned n = 0; n < IDLE_STATEMENTS; ++n) {
+            if (!idle[n].stmt) slot = n;
+            else if (oldest == IDLE_STATEMENTS || idle[n].used < idle[oldest].used) oldest = n;
+        }
+        if (slot < IDLE_STATEMENTS && idle_bytes + bytes <= IDLE_STATEMENT_BYTES) {
+            idle[slot].stmt = stmt;
+            idle[slot].bytes = bytes;
+            idle[slot].used = ++idle_clock;
+            idle_bytes += bytes;
+            return rc;
+        }
+        drop_idle(oldest);
+    }
+}
+
+enum { CACHE_PAGES = 200 };
+
 bool link_reserve_sqlite(void) {
     static void *heap;
     const int capacity = 2 << 20;
@@ -45,10 +124,19 @@ bool link_reserve_sqlite(void) {
     void *arena = malloc(capacity);
     if (!arena)
         return false;
-    // Sorters spill to the SD before filling the reserved heap with runs.
-    int rc = sqlite3_config(SQLITE_CONFIG_PMASZ, 8u);
+    // The heap rounds sizes up to a power of two, so every cached 4 KiB page
+    // took 8 KiB of it. Give pages their own exact slots in the same block.
+    int header = 0;
+    int rc = sqlite3_config(SQLITE_CONFIG_PCACHE_HDRSZ, &header);
+    const int page = (4096 + header + 7) & ~7;
+    const int pages = CACHE_PAGES * page;
     if (rc == SQLITE_OK)
-        rc = sqlite3_config(SQLITE_CONFIG_HEAP, arena, capacity, 32);
+        rc = sqlite3_config(SQLITE_CONFIG_PAGECACHE, arena, page, CACHE_PAGES);
+    // Sorters spill to the SD before filling the reserved heap with runs.
+    if (rc == SQLITE_OK)
+        rc = sqlite3_config(SQLITE_CONFIG_PMASZ, 8u);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_config(SQLITE_CONFIG_HEAP, (char *)arena + pages, capacity - pages, 32);
     if (rc != SQLITE_OK) {
         link_diagnostic("SQLite heap configuration failed: code=%d\n", rc);
         free(arena);
@@ -75,6 +163,7 @@ static void log_storage_error(const char *operation, int rc) {
             sqlite3_int64 used, peak;
             sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &used, &peak, 0);
             link_diagnostic("SQLite heap: used=%lld peak=%lld bytes\n", used, peak);
+            flush_idle();
             if (db) sqlite3_db_release_memory(db);
         }
         break;
@@ -131,7 +220,7 @@ U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
     if (rc == SQLITE_OK)
         rc = sqlite3_exec(db,
                           "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
-                          "PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-256;",
+                          "PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=192;",
                           NULL, NULL, NULL);
     if (rc == SQLITE_OK) {
         inbox_dirty = false;
@@ -147,6 +236,7 @@ U32 i3_ctr6_dbopen(wasmModuleInstance *i) {
     return rc;
 }
 U32 i3_ctr7_dbclose(wasmModuleInstance *i) {
+    flush_idle();
     int rc = sqlite3_close(db);
     if (rc == SQLITE_OK)
         db = NULL;
@@ -157,6 +247,7 @@ void link_shutdown_db(void) {
         sqlite3_finalize(statements[i]);
         statements[i] = NULL;
     }
+    flush_idle();
     sqlite3_close(db);
     db = NULL;
 }
@@ -168,7 +259,14 @@ U32 i3_ctr7_prepare(wasmModuleInstance *i, U32 ptr, U32 size, U32 used) {
     for (U32 id = 1; id < sizeof(statements) / sizeof(*statements); ++id) {
         if (statements[id])
             continue;
+        statements[id] = take_idle(q, size);
+        if (statements[id]) {
+            memcpy(result, &size, 4);
+            return id;
+        }
         int rc = sqlite3_prepare_v2(db, q, (int)size, &statements[id], &end);
+        if ((rc & 0xff) == SQLITE_NOMEM && flush_idle())
+            rc = sqlite3_prepare_v2(db, q, (int)size, &statements[id], &end);
         if (rc != SQLITE_OK) {
             log_storage_error("prepare", rc);
             return -rc;
@@ -180,7 +278,7 @@ U32 i3_ctr7_prepare(wasmModuleInstance *i, U32 ptr, U32 size, U32 used) {
     return -SQLITE_BUSY;
 }
 U32 i3_ctr8_finalize(wasmModuleInstance *i, U32 id) {
-    int rc = sqlite3_finalize(statement(id));
+    int rc = retire(statement(id));
     statements[id] = NULL;
     return rc;
 }

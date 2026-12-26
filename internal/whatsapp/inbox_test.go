@@ -33,7 +33,7 @@ func TestDeletedChatDoesNotReturnWithHistory(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
 		t.Fatal(err)
 	}
 	account := types.NewJID("123", types.DefaultUserServer)
@@ -98,7 +98,7 @@ func TestDeletingMessagePreservesPinnedConversationOrder(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
 CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT,business_name TEXT);`); err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestVisibleEmbeddedPreviewWorksOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -197,7 +197,7 @@ func TestInboxRespectsRemoteReadState(t *testing.T) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
 		t.Fatal(err)
 	}
 	account := types.NewJID("123", types.DefaultUserServer)
@@ -262,7 +262,7 @@ func TestInboxLoadsWholeMessageInBoundedWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -326,7 +326,7 @@ func TestInboxCommitsBeforeAcknowledgingAndRetainsStickerDescriptor(t *testing.T
 	if !dispatch(event) || storageErr == nil {
 		t.Fatal("acknowledged a failed inbox write")
 	}
-	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER); CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT)"); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: account.String()}
@@ -360,7 +360,7 @@ func TestHistoryRetentionPreservesPinnedOrderAndRecentMessages(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
 CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT,business_name TEXT);`); err != nil {
 		t.Fatal(err)
@@ -485,7 +485,7 @@ func TestStickerFavoriteRemovalSurvivesHistoryReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)`); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -531,7 +531,7 @@ func TestFavoriteStickersKeepCatalogOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER)`); err != nil {
 		t.Fatal(err)
 	}
 	s := inbox.Store{DB: db, Account: "123@s.whatsapp.net"}
@@ -563,7 +563,7 @@ func TestStickerPickerCatalogFromLinkedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +674,7 @@ func TestRevokedMessagesStayRemovedAfterSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+	if _, err := db.Exec(`CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);`); err != nil {
 		t.Fatal(err)
 	}
@@ -743,7 +743,7 @@ func TestLiveTextRepliesSurviveReopen(t *testing.T) {
 	db := open()
 	// Start with the pre-reply schema, as an existing installation would.
 	if _, err := db.Exec(`
-CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER);
+CREATE TABLE whatsmeow_chat_settings(our_jid TEXT,chat_jid TEXT,pinned INTEGER,archived INTEGER);
 CREATE TABLE whatsmeow_lid_map(lid TEXT,pn TEXT);
 CREATE TABLE whatsmeow_contacts(our_jid TEXT,their_jid TEXT,full_name TEXT,first_name TEXT,push_name TEXT);
 CREATE TABLE ui_messages(account TEXT,jid TEXT,id TEXT,sender TEXT,sender_jid TEXT DEFAULT '',body TEXT,stamp INTEGER,outgoing INTEGER,PRIMARY KEY(account,jid,id));

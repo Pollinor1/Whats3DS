@@ -96,11 +96,14 @@ static void dial_worker(void *arg) {
     }
     atomic_store(&dial->state, 1);
     // One thread owns each easy handle. Never lend a WASM pointer to it.
+    unsigned quiet = 0;
     while (!atomic_load(&dial->cancelled)) {
         bool worked = perform_transfer(dial, &dial->write, true);
         if (atomic_load(&dial->cancelled)) break;
         worked = perform_transfer(dial, &dial->read, false) || worked;
-        if (!worked) svcSleepThread(2000000ULL);
+        // An idle chat connection shouldn't wake the CPU 500 times a second.
+        quiet = worked ? 0 : quiet + 1;
+        if (!worked) svcSleepThread(quiet < 100 ? 2000000ULL : 10000000ULL);
     }
     curl_easy_cleanup(connection);
     atomic_store(&dial->finished, true);
@@ -188,6 +191,9 @@ U32 i3_ctr4_dial(wasmModuleInstance *i, U32 ptr, U32 len) {
         s32 priority = 0x30;
         svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
         link_diagnostic("TLS dialing: host=%s\n", dial->host);
+        // Threads with equal priority don't preempt each other. A handshake
+        // is seconds of math, so run it below the inbox instead of beside it.
+        if (priority < 0x3f) ++priority;
         dial->thread = threadCreate(dial_worker, dial, 64 * 1024, priority, 0, false);
         if (!dial->thread) {
             curl_easy_cleanup(s);
